@@ -67,13 +67,3 @@ and `release`. Full instructions for Windows, macOS and Ubuntu are in
 | [SETUP.md](SETUP.md)                 | Installation, build, tests, formatting, troubleshooting |
 | [CONTRIBUTING.md](CONTRIBUTING.md)   | Team Git workflow, branches, Pull Requests           |
 
-## Team
-
-| Name        | Responsibility |
-|-------------|----------------|
-| _Member 1_  | _TBD_          |
-| _Member 2_  | _TBD_          |
-| _Member 3_  | _TBD_          |
-| _Member 4_  | _TBD_          |
-
-Course: _TBD_ — Supervisor: _TBD_ — Academic year: _TBD_
