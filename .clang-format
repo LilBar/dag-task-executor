@@ -1,0 +1,39 @@
+# Team C++ style: Google style adapted to 4-space indentation and 100 columns.
+# Requires clang-format 14+ (Ubuntu 22.04 default).
+---
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++17
+
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 100
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+
+DerivePointerAlignment: false
+PointerAlignment: Left
+
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+
+# Include order (separated by blank lines):
+#   0. the header matching the .cpp file (e.g. foo.cpp -> "foo.hpp")
+#   1. C system headers             <pthread.h>
+#   2. C++ standard library         <vector>, <mutex>
+#   3. other libraries              <foo/bar.hpp>
+#   4. project headers              "dag/graph.hpp"
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+IncludeCategories:
+  - Regex: '^<.*\.h>'
+    Priority: 1
+  - Regex: '^<[^.]*>'
+    Priority: 2
+  - Regex: '^<.*>'
+    Priority: 3
+  - Regex: '^".*"'
+    Priority: 4
+...
