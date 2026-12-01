@@ -1,0 +1,31 @@
+# Normalize all text files to LF in the repository and in the working tree,
+# regardless of each developer's core.autocrlf setting.
+* text=auto eol=lf
+
+# Source and configuration files (explicit, for clarity)
+*.cpp           text eol=lf diff=cpp
+*.hpp           text eol=lf diff=cpp
+*.h             text eol=lf diff=cpp
+*.cc            text eol=lf diff=cpp
+*.txt           text eol=lf
+*.cmake         text eol=lf
+*.json          text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.md            text eol=lf diff=markdown
+*.sh            text eol=lf
+
+# Windows-only scripts must keep CRLF
+*.bat           text eol=crlf
+*.cmd           text eol=crlf
+*.ps1           text eol=crlf
+
+# Binary files: never convert, never diff as text
+*.png           binary
+*.jpg           binary
+*.jpeg          binary
+*.gif           binary
+*.ico           binary
+*.pdf           binary
+*.zip           binary
+*.tar.gz        binary

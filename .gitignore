@@ -1,0 +1,60 @@
+# --- Build directories ---
+/build/
+/out/
+cmake-build-*/
+
+# --- CMake-generated files (in-source builds by mistake) ---
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+/Makefile
+install_manifest.txt
+compile_commands.json
+_deps/
+
+# Personal, non-shared presets (CMakePresets.json IS shared and tracked)
+CMakeUserPresets.json
+
+# --- Compiled objects and binaries ---
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.exe
+*.out
+*.app
+*.d
+*.gch
+*.pch
+
+# --- Debug / profiling output ---
+/core
+/core.[0-9]*
+vgcore.*
+*.gcno
+*.gcda
+perf.data*
+
+# --- IDE / editor files ---
+.vscode/
+.idea/
+.vs/
+*.code-workspace
+.cache/
+.clangd
+*.swp
+*.swo
+*~
+\#*\#
+.\#*
+
+# --- OS temporary files ---
+.DS_Store
+Thumbs.db
+desktop.ini
+*:Zone.Identifier
