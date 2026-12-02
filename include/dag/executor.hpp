@@ -17,16 +17,21 @@ struct RunHandle {
 
 class DAGExecutor {
 public:
-    explicit DAGExecutor(std::size_t worker_count);
+    // Zero workers is invalid. Disable event collection for memory benchmarks.
+    explicit DAGExecutor(std::size_t worker_count, bool record_events = true);
     ~DAGExecutor();
 
     DAGExecutor(const DAGExecutor&) = delete;
     DAGExecutor& operator=(const DAGExecutor&) = delete;
 
     // Call public operations without holding the executor mutex.
+    // Copy and validate a private graph snapshot before publishing a run.
+    RunHandle run(const Graph& graph);
+    // Compatibility entry point with the same snapshot and admission rules as run().
     RunHandle submit(std::shared_ptr<const Graph> graph);
     bool cancel(RunId run);
     std::vector<Event> events() const;
+    // Close admission, drain accepted runs, then join. Call from outside pool workers.
     // Serialize shutdown with destruction and other shutdown calls.
     void shutdown();
 
@@ -36,7 +41,7 @@ private:
     void worker_loop();
     // Claim finalization under the mutex if all nodes are terminal.
     bool begin_finalization_locked(GraphRun& run);
-    // Called by the sole finalizer outside the mutex. Acquires it to detach the run.
+    // Sole finalizer enters unlocked, fulfills the promise, then locks to retire the run.
     void finish_run(std::shared_ptr<GraphRun> run);
 
     mutable std::mutex mutex_;

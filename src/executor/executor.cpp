@@ -1,4 +1,5 @@
 #include "dag/executor.hpp"
 
-// TODO(Member 3): Implement submission, the worker loop, and shutdown.
-// TODO(Member 4): Connect cancellation and single-owner result publication.
+// TODO(Member 3): Snapshot and validate before admission, run workers and drain on shutdown.
+// TODO(Member 4): Route cancellation through Scheduler and publish each result exactly once,
+// including empty runs. Keep owning handles alive until after unlocking.

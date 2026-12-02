@@ -7,55 +7,96 @@
 | Member 3 | executor.hpp, thread_pool.hpp, fair_queue.hpp | src/executor |
 | Member 4 | graph_run.hpp, result.hpp, output_store.hpp, event_logger.hpp | src/run |
 
-All components share types.hpp. Node IDs are zero-based indices within a
-graph. Run IDs are assigned by the executor and scoped to that executor.
-Graph stores the validated task definitions and edges. A GraphRun holds a
-shared reference to the graph and owns its dependency counters, node states,
-outputs, and completion promise. The same graph can be submitted more than
-once. Callables used concurrently must synchronize any shared captured state.
+## Graph construction and submission
 
-## Run lifecycle
+`graph.add(name, function, dependsOn)` returns a stable numeric NodeId. Names
+are unique. Dependency order defines task input order. A forward reference
+reserves an ID and a named slot until the task is defined. The bulk constructor
+uses vector indices as IDs. For legacy unnamed bulk nodes, use their numeric
+IDs as diagnostic names. Reject name collisions, empty functions, duplicate
+edges, invalid IDs and unresolved references. Any addition invalidates the
+derived successor lists and topological order.
 
-1. DAGExecutor creates a GraphRun, obtains its future once, and publishes the
-   run. Scheduler initializes dependencies and enqueues ready nodes.
-2. A worker pops a WorkItem from FairQueue and asks Scheduler to claim it.
-   Only a successful Ready-to-Running transition permits task invocation.
-   Claiming gathers predecessor outputs in the order declared in the graph.
-3. The worker unlocks, invokes the task, and captures its output or exception.
-   It then locks again to report completion. Scheduler updates node states,
-   logs transitions, and enqueues eligible children. A task exception marks
-   that node Failed. Dependent nodes that cannot run become Skipped.
-4. Cancellation is requested through DAGExecutor. Scheduler marks eligible
-   Pending and Ready nodes Cancelled. Running tasks finish normally.
-5. When every node is terminal, exactly one caller claims finalization.
-   Finalization detaches the run from the executor under the mutex and
-   fulfills its future after unlocking. The result is indexed by NodeId.
+`graph.validate()` checks the definitions and builds those derived lists.
+A cycle raises `std::invalid_argument` with the actual cycle path, for example
+`load -> parse -> load`. Callers serialize edits to the graph with validation
+and copying. The sequential executor also works from a validated definition.
 
-## Synchronization contract
+`executor.run(graph)` copies the definition and validates that copy outside
+the executor mutex. Each accepted GraphRun owns a private, const snapshot and
+fresh counters, outputs and promise. Later edits to the caller's graph affect
+only future submissions. Tasks that share mutable captured objects must
+synchronize access themselves. The compatibility entry point `submit(ptr)`
+rejects null with `std::invalid_argument` and follows the same snapshot rules.
+Invalid graphs fail synchronously before a run is published.
 
-DAGExecutor owns one mutex and one condition variable. The mutex protects
-the run registry, shutdown flag, ready queues, event log, and mutable run
-fields after publication. Methods ending in _locked require the caller to
-hold this mutex. Scheduler and FairQueue share it through their callers.
-Public executor methods are entered unlocked. Workers wait with a predicate
-covering ready work and the shutdown condition. The executor is responsible
-for notifying workers after changes to that predicate.
+## Scheduling and terminal transitions
 
-Task invocation, copying or destroying user-owned payloads, joining workers,
-and fulfilling futures happen outside the mutex. While locked, move or copy
-output handles only. Move any handle or run reference that may own the last
-reference into a local and release it after unlocking. A finalizer claims
-ownership under the mutex before touching the promise outside it.
+DAGExecutor owns the single mutex and condition variable. After publication,
+the mutex protects the run registry, lifecycle flags, ready queues, mutable
+run state and event log. Every `_locked` method requires the caller to hold
+this mutex. Public executor methods are entered unlocked.
 
-## Decisions to settle during implementation
+1. Under the mutex, the executor checks admission, assigns an executor-local
+   RunId and registers the run with its future obtained once. Scheduler
+   initializes dependency and direct-consumer counts and enqueues ready nodes.
+2. A worker pops a WorkItem and claims Ready → Running under the same mutex
+   used by cancellation. Only the winning claim invokes the task. The worker
+   keeps the snapshot and input handles alive, unlocks, then calls user code.
+3. A worker reports success or failure under the mutex. Cancellation affects
+   Pending and Ready nodes. Running tasks finish normally. Failure skips
+   dependents that cannot run. Scheduler owns **all** terminal transitions,
+   including those requested by cancellation.
+4. Only the first transition into Succeeded, Failed, Skipped or Cancelled
+   records the outcome, decrements remaining_nodes and decrements each
+   predecessor's remaining_consumers. Stale queue entries and repeated
+   cancellation have no bookkeeping effects.
+5. When remaining_nodes reaches zero, one caller changes Active or Cancelling
+   to Finalizing under the mutex. All other callers leave finalization to it.
+   The finalizer owns the frozen run, assembles Result and fulfills the promise
+   once outside the mutex. It then marks Finished and removes the run under
+   the mutex, notifies waiters, and releases its owning reference after unlock.
+   An empty graph uses this same path during run() and returns a ready future.
 
-- Output retention. The first implementation can hold outputs until the
-  run finishes. Decide which outputs the final Result should retain and
-  whether to allow early release after the last consumer claims its inputs.
-  If early release is added, skipped and cancelled consumers must also count
-  toward release. Each worker holds shared handles for the duration of its
-  call. A null handle in Result represents an output that was not retained.
-- Shutdown policy. Agree whether shutdown drains active runs or cancels
-  pending work, and how submission after shutdown is reported.
-- Event retention. Agree whether the executor keeps its full event history
-  or caps it. Expose snapshots through DAGExecutor::events().
+## Output lifetime and results
+
+**Pending professor approval.** The specification requires results for every
+node. Keep terminal state and any error for every NodeId. The proposed memory
+policy keeps successful sink outputs in Result and releases the store's
+reference to intermediate outputs when their last direct consumer is terminal.
+A sink is identified by the graph's empty successor list. A zero remaining
+count alone cannot distinguish a sink from an exhausted intermediate.
+If the specification requires every successful value to be retrievable, retain
+those handles in Result and revisit the memory benchmark expectations.
+
+Check eligibility both when a consumer becomes terminal and when its producer
+publishes. A non-sink can finish after all its consumers have been cancelled
+or skipped. In that case the worker keeps its new output locally for release
+after unlocking, without inserting it into the store.
+
+Completion and cancellation receive a caller-owned vector of handles.
+Before detaching a stored handle, ensure space in that vector (for example,
+append an empty slot first), then move the handle into it. Its lifetime must
+span the lock scope, including exception unwinding. The store only accepts
+a publication into an empty slot. Workers also keep their input handles,
+output, exception and owning run reference alive through unlock. User functions,
+user-defined destructors (including callable captures and exception objects),
+promise fulfillment and thread joins all run outside the executor mutex.
+
+## Executor lifetime and diagnostics
+
+- Reject zero workers with std::invalid_argument before starting threads. If
+  creation fails partway, set the stop flag under the mutex, notify all, join
+  every started thread outside the mutex, then rethrow the startup exception.
+- Shutdown closes admission under the mutex. A racing run is either accepted
+  and drained or rejected with std::runtime_error. Workers continue serving
+  accepted runs until every future has been fulfilled and the registry is
+  empty. Their wait predicate is ready work or (stopping and no active runs).
+  Notify on new work, shutdown and retirement of the last run. Join outside
+  the mutex. Sequential shutdown calls are idempotent. The owner serializes
+  shutdown and destruction and performs both outside pool workers.
+- Events use steady_clock timestamps. Record the worker's thread ID for
+  worker-originated transitions and leave it empty for caller-originated ones.
+  Logging retains events for the executor lifetime when enabled. For memory
+  benchmarks construct a fresh DAGExecutor(worker_count, false) so event
+  history allocates no entries during the measurement.

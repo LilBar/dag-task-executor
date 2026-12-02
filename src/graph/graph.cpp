@@ -1,4 +1,5 @@
 #include "dag/graph.hpp"
 
-// TODO(Member 1): Validate tasks and edges, reject cycles, build successor lists
-// and compute topological order. Implement sequential execution and benchmarks.
+// TODO(Member 1): Assign IDs to named nodes and forward references. Validate definitions,
+// report a named cycle path, and build successor lists and topological order.
+// Implement sequential execution and benchmarks against validated graphs.

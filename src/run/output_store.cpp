@@ -1,3 +1,4 @@
 #include "dag/output_store.hpp"
 
-// TODO(Member 4): Store and release shared outputs under the agreed retention policy.
+// TODO(Member 4): Implement single-publication slots and transfer detached handles
+// to callers. Apply the retention policy once the professor confirms its scope.

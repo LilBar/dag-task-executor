@@ -13,6 +13,9 @@ namespace dag {
 struct NodeExecution {
     NodeState state = NodeState::Pending;
     std::size_t remaining_predecessors = 0;
+    // Scheduler owns this count. Each direct consumer's first terminal transition
+    // subtracts one, including when the producer is still running.
+    std::size_t remaining_consumers = 0;
     std::exception_ptr error;
 };
 

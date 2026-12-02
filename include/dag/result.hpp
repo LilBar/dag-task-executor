@@ -12,7 +12,9 @@ struct NodeResult {
     OutputHandle output;
 };
 
-// Entries are indexed by NodeId. A null output means it was not retained.
+// One entry per NodeId preserves terminal status and any recorded error.
+// Pending professor approval: retain successful sink outputs and release intermediate
+// outputs after their last consumer finishes. A null handle denotes no retained value.
 struct Result {
     RunId run;
     std::vector<NodeResult> nodes;
