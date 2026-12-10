@@ -4,6 +4,7 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <exception>
 
 namespace dag {
 
@@ -186,9 +187,11 @@ void DAGExecutor::worker_loop() {
     }
 }
 
+
 bool DAGExecutor::cancel(RunId run) {
     std::shared_ptr<GraphRun> current_run;
     std::vector<OutputHandle> release_after_unlock;
+    std::exception_ptr diagnostic_error;
     bool finalize = false;
 
     {
@@ -206,15 +209,32 @@ bool DAGExecutor::cancel(RunId run) {
             return false;
         }
 
+        // Reserve before committing cancellation.
+        // At most one stored output per node can be detached.
+        // If allocation fails, the run remains Active
+        // and its queued work remains untouched.
+        release_after_unlock.reserve(
+            current_run->nodes.size()
+        );
+
         current_run->state = RunState::Cancelling;
 
         ready_.erase_run_locked(run);
 
-        scheduler_.cancel_pending_locked(
-            *current_run,
-            release_after_unlock
-        );
+        try {
+            scheduler_.cancel_pending_locked(
+                *current_run,
+                release_after_unlock
+            );
+        } catch (...) {
+            // Under the current Scheduler contract and
+            // with sufficient release storage, diagnostic
+            // failures are reported after bookkeeping.
+            diagnostic_error = std::current_exception();
+        }
 
+        // Always check finalization, even when event
+        // recording failed after cancellation committed.
         finalize = begin_finalization_locked(
             *current_run
         );
@@ -226,8 +246,15 @@ bool DAGExecutor::cancel(RunId run) {
         finish_run(current_run);
     }
 
+    // Report diagnostic failures only after completing
+    // the required lifecycle operations.
+    if (diagnostic_error) {
+        std::rethrow_exception(diagnostic_error);
+    }
+
     return true;
 }
+
 
 bool DAGExecutor::begin_finalization_locked(
     GraphRun& run
