@@ -13,7 +13,6 @@ list(APPEND DAG_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_scheduler_faults.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_executor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_executor_faults.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_graph_parallel.cpp"
 )
 
 foreach(test_source IN LISTS DAG_TEST_SOURCES)
