@@ -1,5 +1,6 @@
 #pragma once
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "dag/event_logger.hpp"
@@ -26,6 +27,11 @@ public:
     void cancel_pending_locked(GraphRun& run, std::vector<OutputHandle>& release_after_unlock);
     // The caller finalizes a run when remaining_nodes reaches zero.
 private:
+    void make_ready_locked(GraphRun& run, NodeId node, std::optional<std::thread::id> worker_id);
+    void finish_node_locked(GraphRun& run, NodeId node, NodeState state,
+                            std::optional<std::thread::id> worker_id,
+                            std::vector<OutputHandle>& release_after_unlock);
+
     FairQueue& ready_;
     EventLogger& events_;
 };
