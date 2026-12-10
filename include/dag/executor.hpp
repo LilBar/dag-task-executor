@@ -4,6 +4,8 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <exception>
+#include <optional>
 
 #include "dag/scheduler.hpp"
 #include "dag/thread_pool.hpp"
@@ -39,8 +41,15 @@ private:
     friend class ThreadPool;
 
     void worker_loop();
+    // Recover an infrastructure-aborted run under the executor mutex.
+    // Returns true if this caller claims finalization.
+    bool recover_run_locked(
+        GraphRun& run,
+        std::optional<NodeId> failed_node,
+        const std::exception_ptr& error
+    ) noexcept;
     // Claim finalization under the mutex if all nodes are terminal.
-    bool begin_finalization_locked(GraphRun& run);
+    bool begin_finalization_locked(GraphRun& run) noexcept;
     // Sole finalizer enters unlocked, fulfills the promise, then locks to retire the run.
     void finish_run(std::shared_ptr<GraphRun> run);
 
