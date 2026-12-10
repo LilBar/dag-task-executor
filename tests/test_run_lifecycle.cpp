@@ -1,7 +1,9 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include "dag/event_logger.hpp"
@@ -149,6 +151,26 @@ static int test_event_logger() {
     return 0;
 }
 
+// Bounded attempt to trigger std::bad_alloc inside EventLogger::record_locked()
+// without modifying EventLogger or leaving test hooks in production code.
+static int test_record_locked_alloc_failure() {
+    EventLogger logger(true);
+    const auto now = std::chrono::steady_clock::now();
+    // Cap iterations so a machine with plenty of RAM doesn't exhaust memory.
+    constexpr std::size_t kMaxPushAttempts = 1000000;
+    for (std::size_t i = 0; i < kMaxPushAttempts; ++i) {
+        logger.record_locked({WorkItem{1, i}, NodeState::Ready, now, std::nullopt});
+        if (logger.incomplete_locked()) {
+            // Once marked incomplete, a subsequent record_locked must not throw
+            // and must keep incomplete_locked() true.
+            logger.record_locked({WorkItem{1, i + 1}, NodeState::Running, now, std::nullopt});
+            CHECK(logger.incomplete_locked());
+            break;
+        }
+    }
+    return 0;
+}
+
 static int test_recovery_contracts() {
     auto graph = make_chain();
     GraphRun run(9, graph);
@@ -178,6 +200,7 @@ int main() {
     if (test_graph_run_independent()) return 1;
     if (test_empty_run_and_future()) return 1;
     if (test_event_logger()) return 1;
+    if (test_record_locked_alloc_failure()) return 1;
     if (test_recovery_contracts()) return 1;
     std::cout << "run lifecycle tests passed\n";
     return 0;
