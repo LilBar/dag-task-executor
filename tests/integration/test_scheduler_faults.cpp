@@ -445,7 +445,7 @@ void test_abort_at_scheduler_faults() {
               "Claim fault must cancel both consumers and retain their input");
     }
     {
-        Fixture f({{}, {0}});
+        Fixture f(std::vector<std::vector<NodeId>>{{}, {0}});
         std::lock_guard lock(f.mutex);
         f.claim(0);
         f.succeed(0);
