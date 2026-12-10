@@ -103,6 +103,8 @@ void DAGExecutor::worker_loop() {
         std::shared_ptr<GraphRun> current_run;
         std::optional<Inputs> inputs;
         NodeId node = 0;
+        std::exception_ptr claim_error;
+        bool claim_finalize = false;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -131,9 +133,30 @@ void DAGExecutor::worker_loop() {
             current_run = it->second;
             node = work->node;
 
-            inputs = scheduler_.claim_locked(
-                *current_run, node
-            );
+            try {
+                inputs = scheduler_.claim_locked(
+                    *current_run,
+                    node
+                );
+            } catch (...) {
+                claim_error = std::current_exception();
+
+                claim_finalize = recover_run_locked(
+                    *current_run,
+                    node,
+                    claim_error
+                );
+            }
+        }
+
+        if (claim_error) {
+            work_available_.notify_all();
+
+            if (claim_finalize) {
+                finish_run(current_run);
+            }
+
+            continue;
         }
 
         // Stale or cancelled work must not execute.
@@ -143,37 +166,71 @@ void DAGExecutor::worker_loop() {
 
         OutputHandle output;
         std::exception_ptr error;
+        std::exception_ptr infrastructure_error;
+        Output value;
 
         // Execute user code WITHOUT the executor mutex.
         try {
             const auto& definition =
                 current_run->graph->nodes().at(node);
 
-            output = std::make_shared<const Output>(
-                definition.task(*inputs)
-            );
+            try {
+                value = definition.task(*inputs);
+            } catch (...) {
+                // User exceptions are ordinary task failures.
+                error = std::current_exception();
+            }
+
+            // Allocate the output handle separately.
+            if (!error) {
+                output = std::make_shared<const Output>(
+                    std::move(value)
+                );
+            }
         } catch (...) {
-            error = std::current_exception();
+            // Internal execution or allocation failure.
+            infrastructure_error = std::current_exception();
         }
 
-        // Detached outputs remain alive until after unlock.
+        // Detached outputs and exceptions remain alive
+        // until after unlocking.
         std::vector<OutputHandle> release_after_unlock;
+        std::exception_ptr completion_error;
         bool finalize = false;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
 
-            scheduler_.complete_locked(
-                *current_run,
-                node,
-                output,
-                error,
-                release_after_unlock
-            );
+            if (infrastructure_error) {
+                finalize = recover_run_locked(
+                    *current_run,
+                    node,
+                    infrastructure_error
+                );
+            } else {
+                try {
+                    scheduler_.complete_locked(
+                        *current_run,
+                        node,
+                        output,
+                        error,
+                        release_after_unlock
+                    );
 
-            finalize = begin_finalization_locked(
-                *current_run
-            );
+                    finalize = begin_finalization_locked(
+                        *current_run
+                    );
+                } catch (...) {
+                    completion_error =
+                        std::current_exception();
+
+                    finalize = recover_run_locked(
+                        *current_run,
+                        node,
+                        completion_error
+                    );
+                }
+            }
         }
 
         work_available_.notify_all();
@@ -191,7 +248,7 @@ void DAGExecutor::worker_loop() {
 bool DAGExecutor::cancel(RunId run) {
     std::shared_ptr<GraphRun> current_run;
     std::vector<OutputHandle> release_after_unlock;
-    std::exception_ptr diagnostic_error;
+    std::exception_ptr infrastructure_error;
     bool finalize = false;
 
     {
@@ -226,18 +283,24 @@ bool DAGExecutor::cancel(RunId run) {
                 *current_run,
                 release_after_unlock
             );
-        } catch (...) {
-            // Under the current Scheduler contract and
-            // with sufficient release storage, diagnostic
-            // failures are reported after bookkeeping.
-            diagnostic_error = std::current_exception();
-        }
 
-        // Always check finalization, even when event
-        // recording failed after cancellation committed.
-        finalize = begin_finalization_locked(
-            *current_run
-        );
+            finalize = begin_finalization_locked(
+                *current_run
+            );
+
+        } catch (...) {
+            infrastructure_error =
+                std::current_exception();
+
+            // Cancellation has already committed.
+            // Recover the entire run without identifying
+            // a specific failed worker node.
+            finalize = recover_run_locked(
+                *current_run,
+                std::nullopt,
+                infrastructure_error
+            );
+        }
     }
 
     work_available_.notify_all();
@@ -246,19 +309,32 @@ bool DAGExecutor::cancel(RunId run) {
         finish_run(current_run);
     }
 
-    // Report diagnostic failures only after completing
-    // the required lifecycle operations.
-    if (diagnostic_error) {
-        std::rethrow_exception(diagnostic_error);
+    // Preserve synchronous exception reporting,
+    // but only after recovery and lifecycle handling.
+    if (infrastructure_error) {
+        std::rethrow_exception(infrastructure_error);
     }
 
     return true;
 }
 
+bool DAGExecutor::recover_run_locked(
+    GraphRun& run,
+    std::optional<NodeId> failed_node,
+    const std::exception_ptr& error
+) noexcept {
+    scheduler_.abort_run_locked(
+        run,
+        failed_node,
+        error
+    );
+
+    return begin_finalization_locked(run);
+}
 
 bool DAGExecutor::begin_finalization_locked(
     GraphRun& run
-) {
+) noexcept {
     if (run.remaining_nodes != 0) {
         return false;
     }
@@ -277,37 +353,47 @@ bool DAGExecutor::begin_finalization_locked(
 void DAGExecutor::finish_run(
     std::shared_ptr<GraphRun> run
 ) {
-    // The finalizer exclusively owns the frozen run state.
-    // Assemble and publish the result outside the mutex.
-    try {
-        Result result;
-        result.run = run->id;
-        result.nodes.resize(run->nodes.size());
+    // The sole finalizer owns the frozen run.
+    // Promise fulfillment happens outside the mutex.
 
-        for (NodeId node = 0;
-             node < run->nodes.size();
-             ++node) {
-
-            const auto& execution = run->nodes[node];
-            auto& destination = result.nodes[node];
-
-            destination.state = execution.state;
-            destination.error = execution.error;
-
-            if (execution.state == NodeState::Succeeded) {
-                destination.output =
-                    run->outputs.take_locked(node);
-            }
-        }
-
-        run->completion.set_value(std::move(result));
-
-    } catch (...) {
+    if (run->infrastructure_error) {
+        // Emergency finalization must not construct
+        // or allocate a normal Result.
         run->completion.set_exception(
-            std::current_exception()
+            run->infrastructure_error
         );
+    } else {
+        try {
+            Result result;
+            result.run = run->id;
+            result.nodes.resize(run->nodes.size());
+
+            for (NodeId node = 0;
+                 node < run->nodes.size();
+                 ++node) {
+
+                const auto& execution = run->nodes[node];
+                auto& destination = result.nodes[node];
+
+                destination.state = execution.state;
+                destination.error = execution.error;
+
+                if (execution.state == NodeState::Succeeded) {
+                    destination.output =
+                        run->outputs.take_locked(node);
+                }
+            }
+
+            run->completion.set_value(std::move(result));
+
+        } catch (...) {
+            run->completion.set_exception(
+                std::current_exception()
+            );
+        }
     }
 
+    // Retire the run only after its future is fulfilled.
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -318,6 +404,9 @@ void DAGExecutor::finish_run(
     }
 
     work_available_.notify_all();
+
+    // The owning run reference and any retained outputs
+    // are released outside the executor mutex.
 }
 
 std::vector<Event> DAGExecutor::events() const {
