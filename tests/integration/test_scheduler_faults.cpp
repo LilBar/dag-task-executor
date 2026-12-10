@@ -254,26 +254,36 @@ void test_claim_diagnostic_allocation() {
     check(false, "Could not inject an allocation fault while logging Running");
 }
 
-void test_cancellation_diagnostic_allocation() {
+void test_cancellation_diagnostic_allocation(bool root_running) {
     for (std::size_t padding = 0; padding <= 128; ++padding) {
         Fixture fixture({{}, {0}, {0}, {0}}, true);
         std::lock_guard lock(fixture.mutex);
-        fixture.claim(0);
+        if (root_running) {
+            fixture.claim(0);
+        }
         for (std::size_t index = 0; index < padding; ++index) {
-            fixture.events.record_locked({{fixture.run.id, 0}, NodeState::Running, {}});
+            const auto state = root_running ? NodeState::Running : NodeState::Ready;
+            fixture.events.record_locked({{fixture.run.id, 0}, state, {}});
         }
         fixture.begin_cancellation();
         if (fails_after(0, [&] { fixture.cancel_waiting(); })) {
-            check(fixture.run.remaining_nodes == 1 && fixture.run.nodes[0].remaining_consumers == 0,
+            const auto expected_running = root_running ? 1u : 0u;
+            check(fixture.run.remaining_nodes == expected_running &&
+                      fixture.run.nodes[0].remaining_consumers == 0,
                   "A cancellation diagnostic fault must still account for all waiting consumers");
-            for (NodeId node : {1, 2, 3}) {
-                check(fixture.run.nodes[node].state == NodeState::Cancelled,
-                      "Cancellation must finish after a diagnostic exception");
+            for (NodeId node = 0; node < fixture.run.nodes.size(); ++node) {
+                const auto expected =
+                    node == 0 && root_running ? NodeState::Running : NodeState::Cancelled;
+                check(fixture.run.nodes[node].state == expected,
+                      "Cancellation must settle every waiting task and preserve running tasks");
             }
             fixture.cancel_waiting();
-            fixture.succeed(0);
-            check(fixture.run.remaining_nodes == 0 && !fixture.run.outputs.get_locked(0),
-                  "The lone running node can still drain the run after a logged error");
+            if (root_running) {
+                fixture.succeed(0);
+            }
+            check(fixture.run.remaining_nodes == 0 && fixture.run.state == RunState::Cancelling &&
+                      !fixture.run.outputs.get_locked(0) && fixture.queue.empty_locked(),
+                  "The executor can claim finalization once cancellation has settled every node");
             return;
         }
     }
@@ -349,8 +359,9 @@ int main() {
     test_enqueue_allocations(1);
     test_enqueue_allocations(3);
     test_claim_diagnostic_allocation();
-    test_cancellation_diagnostic_allocation();
+    test_cancellation_diagnostic_allocation(false);
+    test_cancellation_diagnostic_allocation(true);
     test_completion_diagnostic_allocation();
     test_failure_diagnostic_allocation();
-    std::cout << "PASS: 9 scheduler fault scenarios\n";
+    std::cout << "PASS: 10 scheduler fault scenarios\n";
 }

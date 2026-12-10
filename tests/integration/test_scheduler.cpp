@@ -493,6 +493,61 @@ void test_mixed_runs() {
           "Cancellation must only affect the selected run");
 }
 
+void test_fanout_queue_order() {
+    const auto other_graph = snapshot({{}, {}});
+    for (bool already_queued : {false, true}) {
+        std::vector<std::vector<NodeId>> dependencies{{}, {0}, {0}, {0}};
+        if (already_queued) {
+            dependencies.emplace_back();
+        }
+
+        GraphRun fanout(1, snapshot(dependencies));
+        GraphRun first_other(2, other_graph);
+        GraphRun second_other(3, other_graph);
+        const std::array<GraphRun*, 3> runs{&fanout, &first_other, &second_other};
+        std::mutex mutex;
+        FairQueue queue;
+        EventLogger events;
+        Scheduler scheduler(queue, events);
+        const auto output = std::make_shared<const Output>(42);
+        std::vector<OutputHandle> detached;
+        std::lock_guard lock(mutex);
+        scheduler.start_locked(fanout);
+        scheduler.start_locked(first_other);
+
+        const auto root = queue.pop_locked();
+        check(
+            root && root->run == fanout.id && root->node == 0 && scheduler.claim_locked(fanout, 0),
+            "Fan-out root must be claimed first");
+        scheduler.start_locked(second_other);
+        scheduler.complete_locked(fanout, 0, output, {}, detached);
+        scheduler.complete_locked(fanout, 0, output, {}, detached);
+
+        // A waiting run keeps its round-robin position. A run that becomes ready joins the tail.
+        const std::vector<WorkItem> expected =
+            already_queued
+                ? std::vector<WorkItem>{{2, 0}, {1, 4}, {3, 0}, {2, 1},
+                                        {1, 1}, {3, 1}, {1, 2}, {1, 3}}
+                : std::vector<WorkItem>{{2, 0}, {3, 0}, {1, 1}, {2, 1}, {3, 1}, {1, 2}, {1, 3}};
+        for (const auto& item : expected) {
+            const auto actual = queue.pop_locked();
+            check(actual && actual->run == item.run && actual->node == item.node,
+                  "Fan-out must preserve round-robin and per-run FIFO order");
+        }
+        check(!queue.pop_locked(), "Fan-out must leave no duplicate work in the raw queue");
+
+        for (const auto& item : expected) {
+            auto& run = *runs[item.run - 1];
+            check(scheduler.claim_locked(run, item.node).has_value(), "Queued task must be ready");
+            scheduler.complete_locked(run, item.node, output, {}, detached);
+        }
+        for (const auto* run : runs) {
+            check(run->remaining_nodes == 0, "All three runs must finish after the fan-out");
+        }
+        check(detached.size() == 1 && queue.empty_locked(), "Fan-out releases its input once");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -507,6 +562,7 @@ int main() {
     test_producer_after_skipped_consumer();
     test_deep_failure_chain();
     test_mixed_runs();
-    std::cout << "PASS: 11 scheduler scenarios\n";
+    test_fanout_queue_order();
+    std::cout << "PASS: 12 scheduler scenarios\n";
     return EXIT_SUCCESS;
 }

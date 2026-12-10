@@ -255,12 +255,13 @@ void Scheduler::cancel_pending_locked(GraphRun& run,
 
 void Scheduler::finish_node_locked(GraphRun& run, NodeId node, NodeState state,
                                    std::vector<OutputHandle>& release_after_unlock) {
+    auto& execution = run.nodes[node];
     assert(run.remaining_nodes > 0);
-    assert((state == NodeState::Succeeded || state == NodeState::Failed)
-               ? run.nodes[node].state == NodeState::Running
-               : (state == NodeState::Skipped && run.nodes[node].state == NodeState::Pending) ||
-                     (state == NodeState::Cancelled && is_waiting(run.nodes[node].state)));
-    run.nodes[node].state = state;
+    assert((execution.state == NodeState::Running &&
+            (state == NodeState::Succeeded || state == NodeState::Failed)) ||
+           (execution.state == NodeState::Pending && state == NodeState::Skipped) ||
+           (is_waiting(execution.state) && state == NodeState::Cancelled));
+    execution.state = state;
     --run.remaining_nodes;
 
     for (NodeId predecessor : run.graph->nodes()[node].predecessors) {

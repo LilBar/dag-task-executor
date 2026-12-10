@@ -1,6 +1,5 @@
 #pragma once
 #include <optional>
-#include <thread>
 #include <vector>
 
 #include "dag/event_logger.hpp"

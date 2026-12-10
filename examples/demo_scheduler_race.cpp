@@ -3,6 +3,7 @@
 #include <iostream>
 
 int main() {
+    // Model both workers in one thread so the demonstration has defined behavior.
     // Each worker reads the join counter and later writes its decremented value.
     // Choose the two positions for worker A to enumerate all six legal interleavings.
     int interleavings = 0;
