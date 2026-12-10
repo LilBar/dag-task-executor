@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -80,6 +81,16 @@ void test_construction_and_order() {
     check(graph.successors(0) == std::vector<NodeId>{1, 2}, "successors of a");
     check(graph.successors(3).empty(), "d is a sink");
     check(graph.nodes()[3].predecessors == std::vector<NodeId>{2, 1}, "dependency order kept");
+
+    // Several roots are ordered by increasing ID, whatever order they were referenced in.
+    Graph roots;
+    roots.add("child", noop, {"third"});
+    roots.add("second", noop);
+    roots.add("third", noop);
+    roots.add("fourth", noop);
+    roots.validate();
+    check_topological_order(roots);
+    check(roots.topological_order() == std::vector<NodeId>{1, 2, 3, 0}, "roots ordered by ID");
 }
 
 void test_forward_references() {
@@ -158,8 +169,8 @@ void test_invalid_definitions() {
 
     Graph graph;
     graph.add("a", noop, {"missing"});
-    expect_invalid([&] { graph.validate(); }, "'missing' has no function: unresolved dependency");
-    expect_invalid([&] { execute_sequential(graph); }, "'missing'");
+    expect_invalid([&] { graph.validate(); }, "Task 'a' depends on unknown task 'missing'");
+    expect_invalid([&] { execute_sequential(graph); }, "unknown task 'missing'");
     graph.add("missing", noop);
     graph.validate();
     check_topological_order(graph);
@@ -372,10 +383,14 @@ std::uint64_t mix(std::uint64_t hash, std::uint64_t value) {
     return (hash ^ value) * 1099511628211ULL;
 }
 
-Graph build(const RandomDag& dag) {
+// If runs is given, each task counts its own executions there. It must outlive the graph.
+Graph build(const RandomDag& dag, std::vector<int>* runs = nullptr) {
     std::vector<NodeDefinition> nodes;
     for (NodeId node = 0; node < dag.predecessors.size(); ++node) {
-        auto task = [node, fails = bool(dag.fails[node])](const Inputs& inputs) -> Output {
+        auto task = [node, runs, fails = bool(dag.fails[node])](const Inputs& inputs) -> Output {
+            if (runs) {
+                ++(*runs)[node];
+            }
             if (fails) {
                 throw std::runtime_error("node " + std::to_string(node));
             }
@@ -427,7 +442,8 @@ void test_random_dags() {
     std::size_t skipped = 0;
     for (std::uint64_t seed = 1; seed <= 500; ++seed) {
         const auto dag = random_dag(seed);
-        auto graph = build(dag);
+        std::vector<int> runs(dag.predecessors.size(), 0);
+        auto graph = build(dag, &runs);
         graph.validate();
         check_topological_order(graph);
         const auto result = execute_sequential(graph);
@@ -437,6 +453,8 @@ void test_random_dags() {
                 " (seed " + std::to_string(seed) + ", node " + std::to_string(node) + ")";
             const auto& actual = result.nodes[node];
             check(actual.state == oracle.states[node], "state differs" + where);
+            const int expected_runs = actual.state == NodeState::Skipped ? 0 : 1;
+            check(runs[node] == expected_runs, "runs exactly once, or never if skipped" + where);
             check(bool(actual.error) == (actual.state == NodeState::Failed), "error" + where);
             const bool retained =
                 actual.state == NodeState::Succeeded && graph.successors(node).empty();
@@ -501,9 +519,17 @@ void test_random_cycles() {
 void test_concurrent_readers() {
     const Graph graph = build(random_dag(42));
     const Oracle oracle(random_dag(42));
+    constexpr int thread_count = 4;
+    // Start gate: wait until every thread exists, so that they really overlap.
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
     std::vector<std::thread> threads;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < thread_count; ++i) {
         threads.emplace_back([&] {
+            ++ready;
+            while (!go) {
+                std::this_thread::yield();
+            }
             for (int repeat = 0; repeat < 20; ++repeat) {
                 const auto result = execute_sequential(graph);
                 for (NodeId node = 0; node < result.nodes.size(); ++node) {
@@ -512,6 +538,10 @@ void test_concurrent_readers() {
             }
         });
     }
+    while (ready < thread_count) {
+        std::this_thread::yield();
+    }
+    go = true;
     for (auto& thread : threads) {
         thread.join();
     }

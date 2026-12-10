@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -99,19 +100,19 @@ double median_ms(int repeats, Action action) {
 
 struct Shape {
     std::size_t edges = 0;
-    std::size_t depth = 0;  // Nodes on the longest path.
+    std::size_t critical_path = 0;  // Nodes on the longest path; every task costs the same.
 };
 
 Shape measure_shape(Graph& graph) {
     graph.validate();
     Shape shape;
-    std::vector<std::size_t> depth(graph.nodes().size(), 1);
+    std::vector<std::size_t> longest_path(graph.nodes().size(), 1);
     for (NodeId node : graph.topological_order()) {
         for (NodeId predecessor : graph.nodes()[node].predecessors) {
             ++shape.edges;
-            depth[node] = std::max(depth[node], depth[predecessor] + 1);
+            longest_path[node] = std::max(longest_path[node], longest_path[predecessor] + 1);
         }
-        shape.depth = std::max(shape.depth, depth[node]);
+        shape.critical_path = std::max(shape.critical_path, longest_path[node]);
     }
     return shape;
 }
@@ -124,7 +125,8 @@ int main() {
     const auto task = busy_task(steps);
     std::cout << std::fixed;
 
-    std::cout << "validate(), median of " << repeats << "\n"
+    std::cout << "Hardware threads: " << std::thread::hardware_concurrency() << "\n\n"
+              << "validate(), median of " << repeats << "\n"
               << "shape             nodes     edges         ms   ns/(V+E)\n";
     for (const auto& [name, make] : shapes) {
         for (std::size_t count : {1000, 10000, 100000, 1000000}) {
@@ -140,10 +142,12 @@ int main() {
     }
 
     const double task_us = median_ms(1001, [&] { task({}); }) * 1000;
-    std::cout << "\nexecute_sequential(), 1000 nodes, median of " << repeats
-              << ", one task = " << std::setprecision(2) << task_us << " us\n"
-              << "Bound columns are the theoretical limit min(P, nodes/depth), NOT measurements.\n"
-              << "shape           empty ms    busy ms   depth  bound P=2  bound P=4  bound P=8\n";
+    std::cout
+        << "\nexecute_sequential(), 1000 nodes, median of " << repeats
+        << ", one task = " << std::setprecision(2) << task_us << " us\n"
+        << "Bound columns are the theoretical limit min(P, nodes/critical path), NOT "
+           "measurements.\n"
+        << "shape           empty ms    busy ms  critical path  bound P=2  bound P=4  bound P=8\n";
     for (const auto& [name, make] : shapes) {
         const auto edges = make(1000);
         auto empty = make_graph(edges, busy_task(0));
@@ -152,10 +156,10 @@ int main() {
         const double empty_ms = median_ms(repeats, [&] { execute_sequential(empty); });
         const double busy_ms = median_ms(repeats, [&] { execute_sequential(busy); });
         const double parallelism =
-            static_cast<double>(busy.nodes().size()) / static_cast<double>(shape.depth);
+            static_cast<double>(busy.nodes().size()) / static_cast<double>(shape.critical_path);
         std::cout << std::left << std::setw(14) << name << std::right << std::setprecision(3)
-                  << std::setw(10) << empty_ms << std::setw(11) << busy_ms << std::setw(8)
-                  << shape.depth << std::setprecision(2);
+                  << std::setw(10) << empty_ms << std::setw(11) << busy_ms << std::setw(15)
+                  << shape.critical_path << std::setprecision(2);
         for (double workers : {2.0, 4.0, 8.0}) {
             std::cout << std::setw(11) << std::min(workers, parallelism);
         }

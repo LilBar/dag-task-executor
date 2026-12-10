@@ -3,6 +3,7 @@
 // Not built automatically: DAGExecutor cannot link until Scheduler (Member 2) and GraphRun,
 // OutputStore and EventLogger (Member 4) are merged. Then move this file to tests/.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -66,10 +67,32 @@ std::uint64_t mix(std::uint64_t hash, std::uint64_t value) {
     return (hash ^ value) * 1099511628211ULL;
 }
 
-Graph build(const RandomDag& dag) {
+// Every node has up to two predecessors, so the graph is wide and no task fails.
+RandomDag large_dag(std::size_t count) {
+    RandomDag dag;
+    dag.predecessors.resize(count);
+    dag.fails.resize(count);
+    for (NodeId node = 1; node < count; ++node) {
+        const NodeId first = (node - 1) / 2;
+        const NodeId second = node / 3;
+        dag.predecessors[node].push_back(first);
+        if (second != first) {
+            dag.predecessors[node].push_back(second);
+        }
+    }
+    return dag;
+}
+
+using RunCounts = std::vector<std::atomic<int>>;
+
+// If runs is given, each task counts its own executions there. It must outlive every run.
+Graph build(const RandomDag& dag, RunCounts* runs = nullptr) {
     std::vector<NodeDefinition> nodes;
     for (NodeId node = 0; node < dag.predecessors.size(); ++node) {
-        auto task = [node, fails = bool(dag.fails[node])](const Inputs& inputs) -> Output {
+        auto task = [node, runs, fails = bool(dag.fails[node])](const Inputs& inputs) -> Output {
+            if (runs) {
+                ++(*runs)[node];
+            }
             if (fails) {
                 throw std::runtime_error("node " + std::to_string(node));
             }
@@ -110,6 +133,23 @@ void compare(const Result& expected, const Result& actual, const std::string& wh
     }
 }
 
+void run_and_compare(DAGExecutor& executor, const RandomDag& dag, const std::string& where) {
+    RunCounts runs(dag.predecessors.size());
+    for (auto& count : runs) {
+        count = 0;
+    }
+    auto handle = executor.run(build(dag, &runs));
+    check(handle.result.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
+          "timeout" + where);
+    const auto result = handle.result.get();
+    compare(execute_sequential(build(dag)), result, where);
+    for (NodeId node = 0; node < runs.size(); ++node) {
+        const int expected = result.nodes[node].state == NodeState::Skipped ? 0 : 1;
+        check(runs[node] == expected,
+              "runs exactly once, or never if skipped" + where + ", node " + std::to_string(node));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -118,13 +158,14 @@ int main() {
         for (std::uint64_t seed = 1; seed <= 500; ++seed) {
             const auto where =
                 ": workers " + std::to_string(workers) + ", seed " + std::to_string(seed);
-            const auto graph = build(random_dag(seed));
-            auto handle = executor.run(graph);
-            check(handle.result.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
-                  "timeout" + where);
-            compare(execute_sequential(graph), handle.result.get(), where);
+            run_and_compare(executor, random_dag(seed), where);
         }
         std::cout << "PASS: 500 random DAGs, " << workers << " workers\n";
     }
+
+    // Workers must never wait for each other: 1,000 nodes have to finish on 2 workers.
+    DAGExecutor executor(2);
+    run_and_compare(executor, large_dag(1000), ": 1000 nodes, 2 workers");
+    std::cout << "PASS: 1000 nodes, 2 workers\n";
     return EXIT_SUCCESS;
 }

@@ -66,7 +66,8 @@ Graph::Graph(std::vector<NodeDefinition> nodes) : nodes_(std::move(nodes)) {
 }
 
 NodeId Graph::add(std::string name, TaskFunction function, std::vector<std::string> dependsOn) {
-    // Check everything before modifying the graph, so a rejected call leaves it unchanged.
+    // Strong guarantee: check everything before modifying the graph, so a call that throws
+    // leaves it unchanged and can be retried.
     if (name.empty()) {
         throw std::invalid_argument("Task name must not be empty");
     }
@@ -125,6 +126,9 @@ NodeId Graph::add(std::string name, TaskFunction function, std::vector<std::stri
     return id;
 }
 
+// Expected O(V + E): each node and edge is visited a constant number of times, and name lookups
+// are hash lookups. Idempotent. A rejected graph keeps its definitions, so it can be completed
+// with add() and validated again.
 void Graph::validate() {
     // A failed validation must not leave lists that describe an older definition.
     successors_.clear();
@@ -144,15 +148,18 @@ void Graph::validate() {
             throw std::invalid_argument("Duplicate task name " + quoted(name));
         }
         if (!definition.task) {
-            throw std::invalid_argument(
-                "Task " + quoted(name) +
-                " has no function: unresolved dependency or empty definition");
+            throw std::invalid_argument("Task " + quoted(name) + " has no function");
         }
         for (NodeId predecessor : definition.predecessors) {
             if (predecessor >= count) {
                 throw std::invalid_argument("Task " + quoted(name) +
                                             " depends on invalid node ID " +
                                             std::to_string(predecessor));
+            }
+            // A forward reference that was never defined.
+            if (!nodes_[predecessor].task) {
+                throw std::invalid_argument("Task " + quoted(name) + " depends on unknown task " +
+                                            quoted(display_name(nodes_, predecessor)));
             }
             if (last_consumer[predecessor] == node) {
                 throw std::invalid_argument("Task " + quoted(name) + " depends on " +
@@ -202,6 +209,8 @@ const std::vector<NodeId>& Graph::topological_order() const noexcept {
     return topological_order_;
 }
 
+// O(V + E) plus the cost of the tasks. The caller's graph is never modified, and a task that
+// throws is reported in its NodeResult instead of propagating.
 Result execute_sequential(const Graph& graph) {
     // Same admission rule as DAGExecutor::run(): execute a private validated copy.
     Graph snapshot(graph);
@@ -215,8 +224,10 @@ Result execute_sequential(const Graph& graph) {
         remaining_consumers[node] = snapshot.successors(node).size();
     }
 
-    // Pending professor approval: release an intermediate output once its last direct consumer
-    // is terminal in any state. Called exactly once per node.
+    // Project brief (projects.md L62): release an output once all its consumers finished. A
+    // failed or skipped consumer counts as finished. Called exactly once per node.
+    // Open question for the professor: L53 asks for an output for every node, while L62 releases
+    // outputs. For now only successful sinks keep theirs.
     const auto finish = [&](NodeId node, NodeState state) {
         result.nodes[node].state = state;
         for (NodeId predecessor : definitions[node].predecessors) {

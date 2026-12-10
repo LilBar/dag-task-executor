@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -88,13 +89,27 @@ TaskFunction busy_task(std::uint64_t steps) {
     };
 }
 
+// A failed run skips most of its work and would look fast, so it must not be reported.
+void require_success(const Result& result, std::size_t node_count) {
+    const bool succeeded =
+        result.nodes.size() == node_count &&
+        std::all_of(result.nodes.begin(), result.nodes.end(),
+                    [](const NodeResult& node) { return node.state == NodeState::Succeeded; });
+    if (!succeeded) {
+        std::cerr << "FAILED: a benchmarked run did not succeed\n";
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+// Times an action that returns a Result. The result is checked outside the timed section.
 template <typename Action>
-double median_ms(int repeats, Action action) {
+double median_ms(int repeats, std::size_t node_count, Action action) {
     std::vector<double> samples;
     for (int i = 0; i < repeats; ++i) {
         const auto start = Clock::now();
-        action();
+        const Result result = action();
         samples.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        require_success(result, node_count);
     }
     std::sort(samples.begin(), samples.end());
     return samples[samples.size() / 2];
@@ -106,16 +121,20 @@ int main() {
     constexpr int repeats = 9;
     constexpr std::uint64_t steps = 20000;
     const auto task = busy_task(steps);
-    std::cout << std::fixed << "1000 nodes, median of " << repeats << '\n'
+    std::cout << std::fixed << "1000 nodes, median of " << repeats
+              << ", hardware threads: " << std::thread::hardware_concurrency() << '\n'
               << "shape          workers         ms    speedup\n";
     for (const auto& [name, make] : shapes) {
         const auto graph = make_graph(make(1000), task);
-        const double sequential_ms = median_ms(repeats, [&] { execute_sequential(graph); });
+        const auto count = graph.nodes().size();
+        const double sequential_ms =
+            median_ms(repeats, count, [&] { return execute_sequential(graph); });
         std::cout << std::left << std::setw(14) << name << std::right << std::setw(8) << "seq"
                   << std::setprecision(3) << std::setw(11) << sequential_ms << '\n';
         for (std::size_t workers : {1, 2, 4, 8}) {
             DAGExecutor executor(workers, false);
-            const double ms = median_ms(repeats, [&] { executor.run(graph).result.get(); });
+            const double ms =
+                median_ms(repeats, count, [&] { return executor.run(graph).result.get(); });
             std::cout << std::left << std::setw(14) << name << std::right << std::setw(8) << workers
                       << std::setprecision(3) << std::setw(11) << ms << std::setprecision(2)
                       << std::setw(11) << sequential_ms / ms << '\n';
