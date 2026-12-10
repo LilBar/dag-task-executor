@@ -8,6 +8,7 @@ file(GLOB DAG_TEST_SOURCES CONFIGURE_DEPENDS
 
 # Permanently register production integration tests.
 list(APPEND DAG_TEST_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_graph_parallel.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_scheduler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_scheduler_faults.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_executor.cpp"
