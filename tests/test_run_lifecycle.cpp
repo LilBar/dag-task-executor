@@ -136,6 +136,11 @@ static int test_event_logger() {
     CHECK(!mark_on.incomplete_locked());
     mark_on.mark_incomplete_locked();
     CHECK(mark_on.incomplete_locked());
+    // Subsequent successful record_locked must not clear incomplete_ (sticky).
+    mark_on.record_locked({WorkItem{1, 1}, NodeState::Running,
+                           std::chrono::steady_clock::now(), std::this_thread::get_id()});
+    CHECK(mark_on.incomplete_locked());
+    CHECK(mark_on.snapshot_locked().size() == 1);
 
     EventLogger mark_off(false);
     CHECK(!mark_off.incomplete_locked());
