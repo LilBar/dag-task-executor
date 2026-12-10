@@ -20,6 +20,14 @@ void EventLogger::record_locked(Event event) noexcept {
     }
 }
 
+// Allocation-free marker for emergency diagnostics or late completions in aborted runs.
+// Only sets incomplete_ when logging is enabled.
+void EventLogger::mark_incomplete_locked() noexcept {
+    if (enabled_) {
+        incomplete_ = true;
+    }
+}
+
 bool EventLogger::incomplete_locked() const noexcept {
     return incomplete_;
 }

@@ -20,6 +20,7 @@
 using namespace dag;
 
 static_assert(noexcept(std::declval<EventLogger&>().record_locked(std::declval<Event>())));
+static_assert(noexcept(std::declval<EventLogger&>().mark_incomplete_locked()));
 static_assert(noexcept(std::declval<const EventLogger&>().incomplete_locked()));
 
 static OutputHandle make_output(int v) {
@@ -130,6 +131,16 @@ static int test_event_logger() {
                        std::chrono::steady_clock::now()});
     CHECK(!off.incomplete_locked());
     CHECK(off.snapshot_locked().empty());
+
+    EventLogger mark_on(true);
+    CHECK(!mark_on.incomplete_locked());
+    mark_on.mark_incomplete_locked();
+    CHECK(mark_on.incomplete_locked());
+
+    EventLogger mark_off(false);
+    CHECK(!mark_off.incomplete_locked());
+    mark_off.mark_incomplete_locked();
+    CHECK(!mark_off.incomplete_locked());
     return 0;
 }
 
@@ -145,7 +156,6 @@ static int test_recovery_contracts() {
     }
     CHECK(run.infrastructure_error != nullptr);
 
-    // Verify OutputStore slot access doesn't hold extra references after take_locked.
     OutputHandle h = make_output(99);
     std::weak_ptr<const Output> w = h;
     run.outputs.put_locked(1, h);
