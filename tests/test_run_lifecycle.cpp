@@ -1,6 +1,8 @@
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 #include "dag/event_logger.hpp"
 #include "dag/graph.hpp"
@@ -16,6 +18,9 @@
     } while (0)
 
 using namespace dag;
+
+static_assert(noexcept(std::declval<EventLogger&>().record_locked(std::declval<Event>())));
+static_assert(noexcept(std::declval<const EventLogger&>().incomplete_locked()));
 
 static OutputHandle make_output(int v) {
     return std::make_shared<const Output>(std::any(v));
@@ -107,10 +112,12 @@ static int test_empty_run_and_future() {
 
 static int test_event_logger() {
     EventLogger on(true);
+    CHECK(!on.incomplete_locked());
     on.record_locked({WorkItem{1, 0}, NodeState::Running,
                       std::chrono::steady_clock::now(), std::this_thread::get_id()});
     on.record_locked({WorkItem{1, 0}, NodeState::Succeeded,
                       std::chrono::steady_clock::now()});   // no worker id
+    CHECK(!on.incomplete_locked());
     auto snap = on.snapshot_locked();
     CHECK(snap.size() == 2);
     CHECK(snap[0].worker_id.has_value());
@@ -118,9 +125,36 @@ static int test_event_logger() {
     CHECK(snap[0].time <= snap[1].time);
 
     EventLogger off(false);                        // memory benchmark mode
+    CHECK(!off.incomplete_locked());
     off.record_locked({WorkItem{1, 0}, NodeState::Running,
                        std::chrono::steady_clock::now()});
+    CHECK(!off.incomplete_locked());
     CHECK(off.snapshot_locked().empty());
+    return 0;
+}
+
+static int test_recovery_contracts() {
+    auto graph = make_chain();
+    GraphRun run(9, graph);
+    CHECK(run.infrastructure_error == nullptr);
+
+    try {
+        throw std::runtime_error("infra boom");
+    } catch (...) {
+        run.infrastructure_error = std::current_exception();
+    }
+    CHECK(run.infrastructure_error != nullptr);
+
+    // Verify OutputStore slot access doesn't hold extra references after take_locked.
+    OutputHandle h = make_output(99);
+    std::weak_ptr<const Output> w = h;
+    run.outputs.put_locked(1, h);
+    h.reset();
+    OutputHandle taken = run.outputs.take_locked(1);
+    CHECK(taken != nullptr);
+    CHECK(!w.expired());
+    taken.reset();
+    CHECK(w.expired());
     return 0;
 }
 
@@ -129,6 +163,7 @@ int main() {
     if (test_graph_run_independent()) return 1;
     if (test_empty_run_and_future()) return 1;
     if (test_event_logger()) return 1;
+    if (test_recovery_contracts()) return 1;
     std::cout << "run lifecycle tests passed\n";
     return 0;
 }

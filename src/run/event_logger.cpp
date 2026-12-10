@@ -6,12 +6,22 @@ namespace dag {
 
 EventLogger::EventLogger(bool enabled) : enabled_(enabled) {}
 
-// Caller holds the executor mutex. When disabled, nothing is stored.
-void EventLogger::record_locked(Event event) {
+// Caller holds the executor mutex.
+// When disabled, nothing is stored and incomplete_ stays false.
+// If recording fails (for example allocation failure), drop the event and mark incomplete_.
+void EventLogger::record_locked(Event event) noexcept {
     if (!enabled_) {
         return;
     }
-    events_.push_back(std::move(event));
+    try {
+        events_.push_back(std::move(event));
+    } catch (...) {
+        incomplete_ = true;
+    }
+}
+
+bool EventLogger::incomplete_locked() const noexcept {
+    return incomplete_;
 }
 
 // Returns an owned copy, safe to read after unlocking.

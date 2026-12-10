@@ -32,7 +32,7 @@ struct GraphRun {
     OutputStore outputs;
     std::size_t remaining_nodes;
     RunState state = RunState::Active;
-
+    std::exception_ptr infrastructure_error;
     // A single finalizer claims this under the mutex and fulfills it after unlocking.
     std::promise<Result> completion;
 };
