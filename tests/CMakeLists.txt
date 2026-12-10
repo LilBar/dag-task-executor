@@ -7,6 +7,7 @@
 
 file(GLOB DAG_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.cpp")
 list(APPEND DAG_TEST_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_graph_parallel.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_scheduler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_scheduler_faults.cpp"
 )

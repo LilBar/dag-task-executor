@@ -1,12 +1,10 @@
 // Compares execute_sequential() with DAGExecutor on random graphs with fixed seeds.
-//
-// Not built automatically: DAGExecutor cannot link until Scheduler (Member 2) and GraphRun,
-// OutputStore and EventLogger (Member 4) are merged. Then move this file to tests/.
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <random>
@@ -83,18 +81,32 @@ RandomDag large_dag(std::size_t count) {
     return dag;
 }
 
+// Returns the error that a failing node throws. Called only by the main thread.
+// The errors are kept until the program exits, so a worker never frees one. Otherwise
+// ThreadSanitizer reports a false race between reading an error's message and freeing it: it
+// cannot see the reference count of std::exception_ptr, which is updated inside libstdc++.
+std::exception_ptr error_of(NodeId node) {
+    static std::vector<std::exception_ptr> errors;
+    while (errors.size() <= node) {
+        errors.push_back(
+            std::make_exception_ptr(std::runtime_error("node " + std::to_string(errors.size()))));
+    }
+    return errors[node];
+}
+
 using RunCounts = std::vector<std::atomic<int>>;
 
 // If runs is given, each task counts its own executions there. It must outlive every run.
 Graph build(const RandomDag& dag, RunCounts* runs = nullptr) {
     std::vector<NodeDefinition> nodes;
     for (NodeId node = 0; node < dag.predecessors.size(); ++node) {
-        auto task = [node, runs, fails = bool(dag.fails[node])](const Inputs& inputs) -> Output {
+        const auto error = dag.fails[node] ? error_of(node) : nullptr;
+        auto task = [node, runs, error](const Inputs& inputs) -> Output {
             if (runs) {
                 ++(*runs)[node];
             }
-            if (fails) {
-                throw std::runtime_error("node " + std::to_string(node));
+            if (error) {
+                std::rethrow_exception(error);
             }
             std::uint64_t hash = node + 1;
             for (const auto& input : inputs) {
