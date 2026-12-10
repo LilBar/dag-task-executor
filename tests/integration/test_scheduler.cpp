@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 #include <future>
@@ -26,7 +27,12 @@ void check(bool condition, const char* message) {
     }
 }
 
-std::shared_ptr<const Graph> snapshot(std::initializer_list<std::vector<NodeId>> dependencies) {
+template <class Future>
+void await(const Future& future, const char* message) {
+    check(future.wait_for(std::chrono::seconds(5)) == std::future_status::ready, message);
+}
+
+std::shared_ptr<const Graph> snapshot(const std::vector<std::vector<NodeId>>& dependencies) {
     std::vector<NodeDefinition> definitions;
     for (const auto& predecessors : dependencies) {
         definitions.push_back({[](const Inputs&) -> Output { return 42; }, predecessors,
@@ -190,7 +196,8 @@ void test_concurrent_predecessors() {
     std::promise<void> start_completions;
     const auto start = start_completions.get_future().share();
     std::array<std::promise<void>, 2> claimed;
-    auto worker = [&](std::promise<void>& ready) {
+    std::array<std::promise<void>, 2> completed;
+    auto worker = [&](std::promise<void>& ready, std::promise<void>& done) {
         NodeId node;
         {
             std::lock_guard lock(fixture.mutex);
@@ -200,24 +207,33 @@ void test_concurrent_predecessors() {
             check(fixture.scheduler.claim_locked(fixture.run, node).has_value(), "Worker claim");
         }
         ready.set_value();
-        start.wait();
-        std::lock_guard lock(fixture.mutex);
-        fixture.succeed(node);
+        await(start, "Timed out waiting to start predecessor completions");
+        {
+            std::lock_guard lock(fixture.mutex);
+            fixture.succeed(node);
+        }
+        done.set_value();
     };
     auto first_claim = claimed[0].get_future();
     auto second_claim = claimed[1].get_future();
-    std::thread first(worker, std::ref(claimed[0]));
-    std::thread second(worker, std::ref(claimed[1]));
-    first_claim.wait();
-    second_claim.wait();
+    auto first_completion = completed[0].get_future();
+    auto second_completion = completed[1].get_future();
+    std::thread first(worker, std::ref(claimed[0]), std::ref(completed[0]));
+    std::thread second(worker, std::ref(claimed[1]), std::ref(completed[1]));
+    await(first_claim, "First predecessor did not claim");
+    await(second_claim, "Second predecessor did not claim");
     start_completions.set_value();
+    await(first_completion, "First predecessor did not complete");
+    await(second_completion, "Second predecessor did not complete");
     first.join();
     second.join();
 
     std::lock_guard lock(fixture.mutex);
     check(fixture.run.nodes[2].remaining_predecessors == 0, "Both decrements must be applied");
-    fixture.claim_next(2);
-    check(fixture.queue.empty_locked(), "Concurrent completions must enqueue the join once");
+    const auto work = fixture.queue.pop_locked();
+    check(work && work->run == fixture.run.id && work->node == 2, "Join must be queued");
+    check(!fixture.queue.pop_locked(), "Concurrent completions must enqueue the join once");
+    check(fixture.scheduler.claim_locked(fixture.run, 2).has_value(), "Join must be claimable");
     fixture.succeed(2);
     check(fixture.run.remaining_nodes == 0, "Concurrent join must finish");
 }
@@ -318,7 +334,7 @@ void test_cancellation_interleavings() {
         auto completed = completion_done.get_future();
 
         std::thread worker([&] {
-            start_claim.wait();
+            await(start_claim, "Timed out waiting to claim the root");
             std::optional<Inputs> inputs;
             {
                 std::lock_guard lock(fixture.mutex);
@@ -328,7 +344,7 @@ void test_cancellation_interleavings() {
                 inputs = fixture.scheduler.claim_locked(fixture.run, 0);
             }
             claim_done.set_value();
-            start_completion.wait();
+            await(start_completion, "Timed out waiting to complete the root");
             if (inputs) {
                 std::lock_guard lock(fixture.mutex);
                 fixture.succeed(0);
@@ -338,11 +354,11 @@ void test_cancellation_interleavings() {
 
         if (worker_steps_before_cancel >= 1) {
             allow_claim.set_value();
-            claimed.wait();
+            await(claimed, "Root claim did not finish");
         }
         if (worker_steps_before_cancel == 2) {
             allow_completion.set_value();
-            completed.wait();
+            await(completed, "Root completion did not finish before cancellation");
         }
         {
             std::lock_guard lock(fixture.mutex);
@@ -358,6 +374,7 @@ void test_cancellation_interleavings() {
         if (worker_steps_before_cancel < 2) {
             allow_completion.set_value();
         }
+        await(completed, "Worker did not finish after cancellation");
         worker.join();
 
         std::lock_guard lock(fixture.mutex);
@@ -372,6 +389,110 @@ void test_cancellation_interleavings() {
     }
 }
 
+void test_failure_after_cancellation() {
+    Fixture fixture{{}, {0}};
+    const auto failure = std::make_exception_ptr(std::runtime_error("running task failed"));
+    std::lock_guard lock(fixture.mutex);
+    fixture.claim_next(0);
+    fixture.cancel();
+    fixture.scheduler.complete_locked(fixture.run, 0, {}, failure, fixture.detached);
+    fixture.cancel();
+    check(fixture.run.nodes[0].state == NodeState::Failed && fixture.run.nodes[0].error == failure,
+          "Running task retains its failure after cancellation");
+    check(fixture.run.nodes[1].state == NodeState::Cancelled && fixture.run.remaining_nodes == 0 &&
+              fixture.run.nodes[0].remaining_consumers == 0 && fixture.queue.empty_locked(),
+          "Failure after cancellation must preserve the cancelled consumer and drain the run");
+}
+
+void test_producer_after_skipped_consumer() {
+    Fixture fixture{{}, {}, {0, 1}};
+    const auto failure = std::make_exception_ptr(std::runtime_error("other input failed"));
+    std::lock_guard lock(fixture.mutex);
+    fixture.claim_next(0);
+    fixture.claim_next(1);
+    fixture.scheduler.complete_locked(fixture.run, 1, {}, failure, fixture.detached);
+    check(fixture.run.nodes[2].state == NodeState::Skipped &&
+              fixture.run.nodes[0].remaining_consumers == 0,
+          "A skip must account for the consumer of a still-running producer");
+    fixture.succeed(0);
+    check(fixture.run.nodes[0].state == NodeState::Succeeded && fixture.run.remaining_nodes == 0 &&
+              !fixture.run.outputs.get_locked(0) && fixture.detached.empty() &&
+              fixture.queue.empty_locked(),
+          "A producer finishing after its final consumer was skipped must leave no output stored");
+}
+
+void test_deep_failure_chain() {
+    constexpr NodeId depth = 16384;
+    std::vector<std::vector<NodeId>> dependencies(depth);
+    for (NodeId node = 1; node < depth; ++node) {
+        dependencies[node].push_back(node - 1);
+    }
+    GraphRun run(1, snapshot(dependencies));
+    std::mutex mutex;
+    FairQueue queue;
+    EventLogger events;
+    Scheduler scheduler(queue, events);
+    const auto failure = std::make_exception_ptr(std::runtime_error("chain root failed"));
+    std::vector<OutputHandle> detached;
+    std::lock_guard lock(mutex);
+    scheduler.start_locked(run);
+    const auto work = queue.pop_locked();
+    check(work && work->node == 0 && scheduler.claim_locked(run, 0), "Deep chain root claim");
+    scheduler.complete_locked(run, 0, {}, failure, detached);
+    check(run.remaining_nodes == 0 && queue.empty_locked(), "Deep chain must drain");
+    for (NodeId node = 1; node < depth; ++node) {
+        check(
+            run.nodes[node].state == NodeState::Skipped && run.nodes[node].remaining_consumers == 0,
+            "Every descendant in the deep chain is skipped and accounted for");
+    }
+    check(events.snapshot_locked().size() == depth + 2, "Every chain node logs one terminal event");
+}
+
+void test_mixed_runs() {
+    const auto graph = snapshot({{}, {0}});
+    GraphRun success(1, graph);
+    GraphRun failed(2, graph);
+    GraphRun cancelled(3, graph);
+    std::mutex mutex;
+    FairQueue queue;
+    EventLogger events;
+    Scheduler scheduler(queue, events);
+    const auto output = std::make_shared<const Output>(42);
+    const auto failure = std::make_exception_ptr(std::runtime_error("failed graph"));
+    std::vector<OutputHandle> detached;
+    std::lock_guard lock(mutex);
+    scheduler.start_locked(success);
+    scheduler.start_locked(failed);
+    scheduler.start_locked(cancelled);
+    auto claim = [&](GraphRun& run, NodeId node) {
+        const auto work = queue.pop_locked();
+        check(
+            work && work->run == run.id && work->node == node && scheduler.claim_locked(run, node),
+            "Shared queue must identify the correct run");
+    };
+    claim(success, 0);
+    scheduler.complete_locked(success, 0, output, {}, detached);
+    cancelled.state = RunState::Cancelling;
+    queue.erase_run_locked(cancelled.id);
+    scheduler.cancel_pending_locked(cancelled, detached);
+    claim(failed, 0);
+    scheduler.complete_locked(failed, 0, {}, failure, detached);
+    claim(success, 1);
+    scheduler.complete_locked(success, 1, output, {}, detached);
+    check(success.remaining_nodes == 0 && failed.remaining_nodes == 0 &&
+              cancelled.remaining_nodes == 0 && queue.empty_locked(),
+          "Mixed runs must all drain without cross-run work");
+    check(success.nodes[1].state == NodeState::Succeeded &&
+              success.outputs.get_locked(1) == output && detached.size() == 1,
+          "Successful run retains its sink and detaches its intermediate");
+    check(failed.nodes[0].state == NodeState::Failed && failed.nodes[0].error == failure &&
+              failed.nodes[1].state == NodeState::Skipped,
+          "Failed run preserves its outcome and skips its dependent");
+    check(cancelled.nodes[0].state == NodeState::Cancelled &&
+              cancelled.nodes[1].state == NodeState::Cancelled,
+          "Cancellation must only affect the selected run");
+}
+
 }  // namespace
 
 int main() {
@@ -382,6 +503,10 @@ int main() {
     test_failure_propagation();
     test_cancellation_bookkeeping();
     test_cancellation_interleavings();
-    std::cout << "PASS: 7 scheduler scenarios\n";
+    test_failure_after_cancellation();
+    test_producer_after_skipped_consumer();
+    test_deep_failure_chain();
+    test_mixed_runs();
+    std::cout << "PASS: 11 scheduler scenarios\n";
     return EXIT_SUCCESS;
 }
