@@ -208,6 +208,112 @@ void test_interleaved_operations() {
     std::cout << "PASS: Interleaved operations\n";
 }
 
+
+void test_batch_empty() {
+    FairQueue queue;
+
+    queue.push_batch_locked(1, {});
+    check(queue.empty_locked(),
+          "Empty batch must not register a run");
+
+    queue.push_locked({2, 20});
+    queue.push_batch_locked(2, {});
+
+    expect_pop(queue, 2, 20);
+    check(queue.empty_locked(), "Queue must be empty");
+
+    std::cout << "PASS: Empty batch\n";
+}
+
+void test_batch_new_run() {
+    FairQueue queue;
+
+    queue.push_batch_locked(1, {10, 11, 12});
+
+    expect_pop(queue, 1, 10);
+    expect_pop(queue, 1, 11);
+    expect_pop(queue, 1, 12);
+
+    check(queue.empty_locked(), "Queue must be empty");
+
+    std::cout << "PASS: Batch into new run\n";
+}
+
+void test_batch_existing_run() {
+    FairQueue queue;
+
+    queue.push_locked({1, 10});
+    queue.push_batch_locked(1, {11, 12, 13});
+
+    expect_pop(queue, 1, 10);
+    expect_pop(queue, 1, 11);
+    expect_pop(queue, 1, 12);
+    expect_pop(queue, 1, 13);
+
+    check(queue.empty_locked(), "Queue must be empty");
+
+    std::cout << "PASS: Batch into existing run\n";
+}
+
+void test_batch_round_robin() {
+    FairQueue queue;
+
+    queue.push_batch_locked(1, {10, 11, 12});
+    queue.push_batch_locked(2, {20, 21});
+    queue.push_batch_locked(3, {30, 31});
+
+    expect_pop(queue, 1, 10);
+    expect_pop(queue, 2, 20);
+    expect_pop(queue, 3, 30);
+    expect_pop(queue, 1, 11);
+    expect_pop(queue, 2, 21);
+    expect_pop(queue, 3, 31);
+    expect_pop(queue, 1, 12);
+
+    check(queue.empty_locked(), "Queue must be empty");
+
+    std::cout << "PASS: Batch round-robin\n";
+}
+
+void test_batch_preserves_run_position() {
+    FairQueue queue;
+
+    queue.push_batch_locked(1, {10, 11});
+    queue.push_batch_locked(2, {20, 21});
+
+    expect_pop(queue, 1, 10);
+
+    // Run 2 is now first. Appending to run 1
+    // must not move it ahead of run 2.
+    queue.push_batch_locked(1, {12, 13});
+
+    expect_pop(queue, 2, 20);
+    expect_pop(queue, 1, 11);
+    expect_pop(queue, 2, 21);
+    expect_pop(queue, 1, 12);
+    expect_pop(queue, 1, 13);
+
+    check(queue.empty_locked(), "Queue must be empty");
+
+    std::cout << "PASS: Batch preserves run position\n";
+}
+
+void test_batch_erase_run() {
+    FairQueue queue;
+
+    queue.push_batch_locked(1, {10, 11, 12});
+    queue.push_batch_locked(2, {20, 21});
+
+    queue.erase_run_locked(1);
+
+    expect_pop(queue, 2, 20);
+    expect_pop(queue, 2, 21);
+
+    check(queue.empty_locked(), "Queue must be empty");
+
+    std::cout << "PASS: Erase batch-inserted run\n";
+}
+
 int main() {
     // Simulate the executor's external mutex.
     std::mutex executor_mutex;
@@ -223,6 +329,12 @@ int main() {
     test_erase_nonexistent_run();
     test_repeated_erase();
     test_interleaved_operations();
+    test_batch_empty();
+    test_batch_new_run();
+    test_batch_existing_run();
+    test_batch_round_robin();
+    test_batch_preserves_run_position();
+    test_batch_erase_run();
 
     std::cout << "\nAll FairQueue tests passed!\n";
 
