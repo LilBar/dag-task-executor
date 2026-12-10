@@ -4,6 +4,7 @@
 #include <optional>
 #include <unordered_map>
 #include <vector>
+#include <list>
 
 #include "dag/types.hpp"
 
@@ -29,7 +30,7 @@ public:
 
 private:
     std::unordered_map<RunId, std::deque<NodeId>> ready_;
-    std::deque<RunId> ready_runs_;
+    std::list<RunId> ready_runs_;
 };
 
 }  // namespace dag

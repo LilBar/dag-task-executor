@@ -167,12 +167,73 @@ void test_batch_rollback(bool existing_run) {
               << " allocation failure points\n";
 }
 
+
+void test_allocation_free_pop() {
+    FairQueue queue;
+
+    constexpr NodeId task_count = 4096;
+
+    std::vector<NodeId> batch;
+
+    for (NodeId node = 0; node < task_count; ++node) {
+        batch.push_back(node);
+    }
+
+    queue.push_batch_locked(1, batch);
+    queue.push_batch_locked(2, batch);
+    queue.push_batch_locked(3, batch);
+
+    bool threw = false;
+    bool correct_order = true;
+
+    // Disable all ordinary heap allocations.
+    allocations_before_failure = 0;
+
+    try {
+        for (NodeId node = 0; node < task_count; ++node) {
+            for (RunId run = 1; run <= 3; ++run) {
+                auto work = queue.pop_locked();
+
+                if (!work ||
+                    work->run != run ||
+                    work->node != node) {
+                    correct_order = false;
+                }
+            }
+        }
+
+        if (!queue.empty_locked()) {
+            correct_order = false;
+        }
+
+        if (queue.pop_locked().has_value()) {
+            correct_order = false;
+        }
+
+    } catch (...) {
+        threw = true;
+    }
+
+    // Restore normal allocation before reporting results.
+    allocations_before_failure = -1;
+
+    check(!threw, "Queue pop attempted allocation");
+    check(correct_order, "Incorrect round-robin order");
+
+    std::cout
+        << "PASS: Allocation-free pop of "
+        << task_count * 3
+        << " tasks\n";
+}
+
+
 int main() {
     std::mutex executor_mutex;
     std::lock_guard<std::mutex> lock(executor_mutex);
 
     test_batch_rollback(true);
     test_batch_rollback(false);
+    test_allocation_free_pop();
 
     std::cout << "\nAll FairQueue fault tests passed!\n";
 
