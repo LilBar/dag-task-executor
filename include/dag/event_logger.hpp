@@ -19,12 +19,16 @@ class EventLogger {
 public:
     // When disabled, record_locked stores no events (memory benchmark mode).
     explicit EventLogger(bool enabled = true);
-    // Both methods require the executor mutex. Returned events are an owned snapshot.
-    void record_locked(Event event);
+    // All _locked methods require the executor mutex (including mark_incomplete_locked
+    // and incomplete_locked). snapshot_locked returns an owned copy safe after unlock.
+    void record_locked(Event event) noexcept;
+    void mark_incomplete_locked() noexcept;
+    bool incomplete_locked() const noexcept;
     std::vector<Event> snapshot_locked() const;
 
 private:
     const bool enabled_;
+    bool incomplete_ = false;
     std::vector<Event> events_;
 };
 
