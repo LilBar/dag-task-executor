@@ -6,6 +6,10 @@
 # automatically; add them explicitly if several tests need them.
 
 file(GLOB DAG_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.cpp")
+list(APPEND DAG_TEST_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_scheduler.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/integration/test_scheduler_faults.cpp"
+)
 
 foreach(test_source IN LISTS DAG_TEST_SOURCES)
     get_filename_component(test_name "${test_source}" NAME_WE)
@@ -13,7 +17,3 @@ foreach(test_source IN LISTS DAG_TEST_SOURCES)
     target_link_libraries(${test_name} PRIVATE dag::executor)
     add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
-
-if(NOT DAG_TEST_SOURCES)
-    message(STATUS "dag_task_executor: no tests/test_*.cpp found, no test targets created")
-endif()
