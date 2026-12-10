@@ -3,13 +3,12 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
-#include <iterator>
 #include <stdexcept>
 #include <thread>
-#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace dag {
 namespace {
@@ -69,20 +68,21 @@ void enqueue_successors(FairQueue& queue, const GraphRun& run,
     if (first == successors.end()) {
         return;
     }
-    if (std::none_of(std::next(first), successors.end(), becomes_ready)) {
+    const auto additional = std::count_if(first + 1, successors.end(), becomes_ready);
+    if (additional == 0) {
         queue.push_locked({run.id, *first});
         return;
     }
 
-    // A single push is strongly exception-safe. Stage a batch before replacing the queue.
-    static_assert(std::is_nothrow_move_assignable_v<FairQueue>);
-    FairQueue staged = queue;
-    for (auto it = first; it != successors.end(); ++it) {
+    std::vector<NodeId> ready_nodes;
+    ready_nodes.reserve(static_cast<std::size_t>(additional) + 1);
+    ready_nodes.push_back(*first);
+    for (auto it = first + 1; it != successors.end(); ++it) {
         if (becomes_ready(*it)) {
-            staged.push_locked({run.id, *it});
+            ready_nodes.push_back(*it);
         }
     }
-    queue = std::move(staged);
+    queue.push_batch_locked(run.id, ready_nodes);
 }
 
 }  // namespace

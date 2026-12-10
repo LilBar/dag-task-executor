@@ -36,13 +36,11 @@ g++ -std=c++17 -O3 -DNDEBUG -pthread -Iinclude \
 
 Each stress run submits 64 graphs of 128 tasks per worker count. The program expects zero duplicate and missing executions, dependency-order violations, invalid state transitions, and incorrect results. It checks order at Ready and Running events, checks task inputs in declared order, and verifies sink output retention. Elapsed time covers graph construction, submission, execution, and waiting for results. The event and result audit runs afterward.
 
-The enqueue benchmark times `Scheduler::complete_locked()` with the executor mutex already held and logging disabled. A second run contributes 1,000, 4,000, 16,000, or 32,000 queued roots. One successor exercises the single insertion path and four exercise the queue transaction. Graph validation, admission, claiming, and queue checks occur outside the timing window. Each case has five warmups and 101 timed samples and reports the median and 95th percentile in microseconds. The first warmup checks the full pop order and exact queue contents.
+The enqueue benchmark times `Scheduler::complete_locked()` with the executor mutex already held and logging disabled. A second run contributes 1,000, 4,000, 16,000, or 32,000 queued roots. One successor exercises `push_locked()` and four exercise `push_batch_locked()`. Graph validation, admission, claiming, and queue checks occur outside the timing window. Each case has five warmups and 101 timed samples and reports the median and 95th percentile in microseconds. The first warmup checks the full pop order and exact queue contents.
 
-## Executor and run component follow-ups
+## Batch insertion and integration follow-ups
 
-The scheduler prepares release capacity and the failure traversal before changing node state or counters. A fan-out that readies several successors stages insertions in a copy of the existing `FairQueue` and commits the queue with a non-throwing move assignment. A single successor uses the existing strong guarantee for one push. Copying costs time and memory proportional to queued work per batch. Repeated fan-outs into a growing queue can make the cumulative work quadratic.
-
-**Member 3, batch insertion.** Agree on a batch operation for one run under the existing mutex. On success it appends the items in FIFO order. A run already waiting keeps its round-robin position, and a newly ready run is registered once at the tail. On allocation failure the queue must retain its exact contents and order, including unrelated runs. One implementation records the target deque's original size and rolls back appended entries with `pop_back()`. If the run was newly inserted, erase the entry if any append or round-robin registration fails. Exercise both paths with allocation faults. These guarantees let the scheduler replace the copy while retaining publication rollback and leaving counters uncommitted on failure.
+The scheduler gathers only the successors whose final predecessor just completed. A single successor uses `push_locked()`. Several successors use Member 3's `push_batch_locked()` from `5beea0b`, cherry-picked as `0a70c2d`. The batch appends to the target run's deque. A waiting run keeps its round-robin position, and a newly ready run joins the tail once. On allocation failure, the queue retains its exact logical contents and order. The scheduler then rolls back tentative output publication and propagates the exception before touching node states or counters. The scheduler's temporary storage grows with the number of newly ready successors. This addresses [PR #4's queue-copy comment](https://github.com/LilBar/dag-task-executor/pull/4#discussion_r4876230589) in the working tree.
 
 **Member 3, executor recovery.** In `cancel()`, reserve up to one release slot per node in the caller-owned vector while the run is still Active and its queue entries are intact. If reservation throws, leave the run Active. After setting Cancelling and removing work, catch a scheduler diagnostic exception while still holding the mutex, claim finalization when `remaining_nodes` is zero, then unlock, notify, and run the finalizer before reporting the exception. A running task may still finish after a cancellation diagnostic error. Test diagnostic faults both with a running task and when cancellation can finalize immediately.
 
@@ -67,15 +65,6 @@ Each cell below is one run of 8,192 tasks. Across 131,072 tasks there were zero 
 | 4 | 74.68 | 22.21 | 208.34 | 125.07 |
 | 8 | 76.71 | 35.96 | 216.05 | 154.27 |
 
-Release enqueue results in microseconds per completion follow. This workload runs with logging disabled and records the cost of completing a producer whose successors join an unrelated run's backlog.
-
-| Queued tasks | One successor median | One successor p95 | Four successors median | Four successors p95 |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 0.208 | 1.325 | 1.587 | 3.075 |
-| 4,000 | 0.404 | 1.888 | 4.885 | 7.921 |
-| 16,000 | 1.266 | 2.501 | 19.077 | 25.844 |
-| 32,000 | 1.629 | 2.525 | 53.257 | 77.679 |
-
 ### PR #4 follow-up
 
 The follow-up used the production Graph from `89e479a` in a temporary build with the branch's Scheduler, FairQueue, executor, and thread pool. Only GraphRun, OutputStore, and EventLogger used temporary substitutes. The scheduler suite passed 12 scenarios and the fault suite passed 10, including cancellation with and without a running task, in Debug, Release, ThreadSanitizer, and AddressSanitizer with undefined-behavior and leak checks. The executor suite and worker stress run passed in those four configurations.
@@ -83,5 +72,22 @@ The follow-up used the production Graph from `89e479a` in a temporary build with
 Member 1's parallel comparison passed 2,000 randomized DAGs each in Debug, Release, and AddressSanitizer. Under ThreadSanitizer, it reported a race between reading a task exception message and destroying `std::runtime_error`. A separate program using only standard-library `std::exception_ptr` ownership and transfer through a future reproduced the same report under GCC 15.2.0. The randomized ThreadSanitizer run remains unverified past that report.
 
 Bounded fault probes against the current executor confirmed that an injected logging allocation failure reaches `std::terminate` on both completion paths. When cancelling a run with zero running tasks, the corresponding fault left the future and shutdown pending even after the unrelated running task completed. The scheduler regression verifies the cancellation state and counts needed for the executor's finalization check after the diagnostic exception.
+
+### Batch insertion comparison
+
+Both Release binaries used the same benchmark source, GCC 15.2.0 with `-O3 -DNDEBUG`, FairQueue from `0a70c2d`, and Graph from `89e479a`. GraphRun, OutputStore, and EventLogger used the same temporary substitutes in both binaries. The before binary used the scheduler source at `0a70c2d`. The after binary used the batch insertion change. There were three runs per binary, with order alternated and 101 timed samples per case in each run. The table reports the median across the three run medians and the median across the three run p95s, in microseconds per completion.
+
+| Queued tasks | New successors | Before median / p95 | After median / p95 | Median speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1 | 0.157 / 0.308 | 0.168 / 0.357 | 0.93× |
+| 1,000 | 4 | 0.992 / 1.227 | 0.255 / 0.422 | 3.9× |
+| 4,000 | 1 | 0.236 / 0.914 | 0.209 / 0.515 | 1.13× |
+| 4,000 | 4 | 3.787 / 6.997 | 0.351 / 1.045 | 10.8× |
+| 16,000 | 1 | 0.393 / 1.235 | 0.400 / 1.477 | 0.98× |
+| 16,000 | 4 | 16.521 / 23.482 | 0.746 / 2.119 | 22.1× |
+| 32,000 | 1 | 0.747 / 2.265 | 0.722 / 2.231 | 1.03× |
+| 32,000 | 4 | 28.142 / 55.822 | 1.018 / 2.757 | 27.6× |
+
+Both registered FairQueue executables passed in the Debug, Release, and ThreadSanitizer presets. In direct runs with production Graph and the temporary run components, all 12 scheduler, 11 scheduler fault, and 14 executor scenarios passed in Debug, Release, ThreadSanitizer, and AddressSanitizer with undefined-behavior and leak checks. The scheduler fault sweep checked 22 allocation failure points for a newly ready run and 19 for an already queued run, each with 1,024 successors. The FairQueue fault suite checked 136 and 133 points, respectively. Worker stress passed in all four configurations. The randomized Graph comparison passed in Debug, Release, and ASan/UBSan. Its ThreadSanitizer run stopped on the previously reproduced exception-lifetime warning described above.
 
 Full production integration awaits the production Graph merge, GraphRun, OutputStore, EventLogger, and the executor recovery changes above. The sink-only output retention policy remains pending professor approval.

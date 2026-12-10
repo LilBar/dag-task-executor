@@ -184,17 +184,23 @@ void test_failure_planning_allocations() {
     check(false, "Failure-planning allocation sweep must reach a successful attempt");
 }
 
-void test_enqueue_allocations(std::size_t fan_out) {
-    // Keep a separate ready root in the batch case to check that rollback preserves queued work.
-    const NodeId first_dependent = fan_out == 1 ? 1 : 2;
+void test_enqueue_allocations(std::size_t fan_out, bool already_queued) {
+    const NodeId first_dependent = already_queued ? 2 : 1;
     std::vector<std::vector<NodeId>> dependencies(first_dependent + fan_out);
     for (NodeId node = first_dependent; node < dependencies.size(); ++node) {
         dependencies[node].push_back(0);
     }
+    const auto other_graph = make_graph({{}, {}});
     for (std::size_t index = 0; index < 128; ++index) {
         Fixture fixture(dependencies);
+        GraphRun other(2, other_graph);
         std::lock_guard lock(fixture.mutex);
         fixture.claim(0);
+        fixture.scheduler.start_locked(other);
+        const auto expect_pop = [&](RunId run, NodeId node) {
+            const auto work = fixture.queue.pop_locked();
+            check(work && work->run == run && work->node == node, "Unexpected queue order");
+        };
         const bool threw = fails_after(index, [&] { fixture.succeed(0); });
         if (threw) {
             check(fixture.run.nodes[0].state == NodeState::Running &&
@@ -206,26 +212,37 @@ void test_enqueue_allocations(std::size_t fan_out) {
                           fixture.run.nodes[node].remaining_predecessors == 1,
                       "Failed enqueue must preserve each dependent's state and counter");
             }
-            if (first_dependent == 2) {
-                const auto existing = fixture.queue.pop_locked();
-                check(existing && existing->node == 1, "Existing ready work must survive rollback");
-                check(!fixture.queue.pop_locked(),
-                      "Rollback must leave no partially queued successors");
-                fixture.queue.push_locked(*existing);
-            } else {
-                check(!fixture.queue.pop_locked(),
-                      "Failed single enqueue must leave the queue empty");
+            if (already_queued) {
+                expect_pop(fixture.run.id, 1);
             }
+            expect_pop(other.id, 0);
+            expect_pop(other.id, 1);
+            check(!fixture.queue.pop_locked(),
+                  "Rollback must leave no partially queued successors");
+
+            if (already_queued) {
+                fixture.queue.push_locked({fixture.run.id, 1});
+            }
+            fixture.queue.push_locked({other.id, 0});
+            fixture.queue.push_locked({other.id, 1});
             fixture.succeed(0);
         }
-        for (NodeId node = 1; node < dependencies.size(); ++node) {
-            const auto work = fixture.queue.pop_locked();
-            check(work && work->node == node,
-                  "Existing root and successors must be queued once in order");
+        if (already_queued) {
+            expect_pop(fixture.run.id, 1);
+        }
+        expect_pop(other.id, 0);
+        expect_pop(fixture.run.id, first_dependent);
+        expect_pop(other.id, 1);
+        for (NodeId node = first_dependent + 1; node < dependencies.size(); ++node) {
+            expect_pop(fixture.run.id, node);
         }
         check(!fixture.queue.pop_locked(), "Queue itself must contain no duplicates after retry");
         if (!threw) {
-            check(index > 0, "Injected at least one queue allocation fault");
+            check(index >= (fan_out == 1 ? 1u : 2u),
+                  "Sweep must reach queue allocation faults beyond batch preparation");
+            std::cout << "PASS: enqueue rollback, " << fan_out << " successors, "
+                      << (already_queued ? "existing" : "new") << " ready run, " << index
+                      << " allocation failure points\n";
             return;
         }
     }
@@ -356,12 +373,14 @@ int main() {
     test_terminal_release_allocation();
     test_cancellation_release_allocation();
     test_failure_planning_allocations();
-    test_enqueue_allocations(1);
-    test_enqueue_allocations(3);
+    test_enqueue_allocations(1, false);
+    // Span queue blocks so fault injection exercises a partially inserted batch.
+    test_enqueue_allocations(1024, false);
+    test_enqueue_allocations(1024, true);
     test_claim_diagnostic_allocation();
     test_cancellation_diagnostic_allocation(false);
     test_cancellation_diagnostic_allocation(true);
     test_completion_diagnostic_allocation();
     test_failure_diagnostic_allocation();
-    std::cout << "PASS: 10 scheduler fault scenarios\n";
+    std::cout << "PASS: 11 scheduler fault scenarios\n";
 }
