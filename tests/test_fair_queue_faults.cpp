@@ -6,6 +6,7 @@
 #include <mutex>
 #include <new>
 #include <vector>
+#include <utility>
 
 namespace {
 
@@ -57,6 +58,16 @@ void operator delete[](void* ptr, std::size_t) noexcept {
 using dag::FairQueue;
 using dag::NodeId;
 using dag::RunId;
+
+static_assert(
+    noexcept(std::declval<FairQueue&>().pop_locked()),
+    "FairQueue::pop_locked must be noexcept"
+);
+
+static_assert(
+    noexcept(std::declval<FairQueue&>().erase_run_locked(RunId{})),
+    "FairQueue::erase_run_locked must be noexcept"
+);
 
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -226,6 +237,104 @@ void test_allocation_free_pop() {
         << " tasks\n";
 }
 
+void test_allocation_free_erase() {
+    FairQueue queue;
+
+    constexpr NodeId task_count = 4096;
+
+    std::vector<NodeId> batch;
+
+    for (NodeId node = 0; node < task_count; ++node) {
+        batch.push_back(node);
+    }
+
+    queue.push_batch_locked(1, batch);
+    queue.push_batch_locked(2, batch);
+    queue.push_batch_locked(3, batch);
+
+    bool correct_order = true;
+    bool empty_after_removal = false;
+
+    // Disable ordinary heap allocations throughout
+    // emergency removal and subsequent queue operations.
+    allocations_before_failure = 0;
+
+    // Remove an existing run containing many queued tasks.
+    queue.erase_run_locked(2);
+
+    // Repeated removal must be harmless.
+    queue.erase_run_locked(2);
+
+    // Removing an unknown run must also be harmless.
+    queue.erase_run_locked(999);
+
+    // Remaining runs must preserve FIFO and
+    // round-robin ordering.
+    for (NodeId node = 0; node < task_count; ++node) {
+        auto first = queue.pop_locked();
+        auto second = queue.pop_locked();
+
+        if (!first ||
+            first->run != 1 ||
+            first->node != node) {
+            correct_order = false;
+        }
+
+        if (!second ||
+            second->run != 3 ||
+            second->node != node) {
+            correct_order = false;
+        }
+    }
+
+    empty_after_removal =
+        queue.empty_locked() &&
+        !queue.pop_locked().has_value();
+
+    // Removing from an empty queue must be harmless.
+    queue.erase_run_locked(1);
+    queue.erase_run_locked(3);
+
+    // Restore normal allocation.
+    allocations_before_failure = -1;
+
+    check(correct_order,
+          "Emergency removal corrupted queue ordering");
+
+    check(empty_after_removal,
+          "Emergency removal left unexpected tasks");
+
+    check(queue.empty_locked(),
+          "Removal from empty queue changed its state");
+
+    // Verify removal of the final remaining run.
+    queue.push_batch_locked(4, batch);
+
+    allocations_before_failure = 0;
+
+    queue.erase_run_locked(4);
+
+    const bool final_run_removed =
+        queue.empty_locked() &&
+        !queue.pop_locked().has_value();
+
+    allocations_before_failure = -1;
+
+    check(final_run_removed,
+          "Final run removal failed");
+
+    // Verify that the queue remains reusable.
+    queue.push_locked({5, 50});
+
+    expect_pop(queue, 5, 50);
+
+    check(queue.empty_locked(),
+          "Queue unusable after emergency removal");
+
+    std::cout
+        << "PASS: Allocation-free emergency run removal\n";
+}
+
 
 int main() {
     std::mutex executor_mutex;
@@ -234,6 +343,7 @@ int main() {
     test_batch_rollback(true);
     test_batch_rollback(false);
     test_allocation_free_pop();
+    test_allocation_free_erase();
 
     std::cout << "\nAll FairQueue fault tests passed!\n";
 

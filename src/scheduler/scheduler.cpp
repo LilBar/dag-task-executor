@@ -153,11 +153,15 @@ void Scheduler::complete_locked(GraphRun& run, NodeId node, const OutputHandle& 
 
     assert(run.state == RunState::Active || run.state == RunState::Cancelling);
     assert(execution.remaining_predecessors == 0 && !execution.error);
+    if (run.infrastructure_error) {
+        execution.error = error;
+        finish_node_locked(run, node, error ? NodeState::Failed : NodeState::Succeeded, nullptr);
+        return;
+    }
+
     const auto worker_id = std::this_thread::get_id();
-    std::exception_ptr diagnostic_error;
     auto record = [&](NodeId id, NodeState state) {
-        record_locked({{run.id, id}, state, std::chrono::steady_clock::now(), worker_id},
-                      diagnostic_error);
+        events_.record_locked({{run.id, id}, state, std::chrono::steady_clock::now(), worker_id});
     };
 
     if (error) {
@@ -166,11 +170,8 @@ void Scheduler::complete_locked(GraphRun& run, NodeId node, const OutputHandle& 
         execution.error = error;
         for (NodeId affected_node : affected) {
             const auto state = affected_node == node ? NodeState::Failed : NodeState::Skipped;
-            finish_node_locked(run, affected_node, state, release_after_unlock);
+            finish_node_locked(run, affected_node, state, &release_after_unlock);
             record(affected_node, state);
-        }
-        if (diagnostic_error) {
-            std::rethrow_exception(diagnostic_error);
         }
         return;
     }
@@ -202,7 +203,7 @@ void Scheduler::complete_locked(GraphRun& run, NodeId node, const OutputHandle& 
         }
     }
 
-    finish_node_locked(run, node, NodeState::Succeeded, release_after_unlock);
+    finish_node_locked(run, node, NodeState::Succeeded, &release_after_unlock);
     record(node, NodeState::Succeeded);
     if (run.state == RunState::Active) {
         for (NodeId successor : successors) {
@@ -216,9 +217,6 @@ void Scheduler::complete_locked(GraphRun& run, NodeId node, const OutputHandle& 
                 }
             }
         }
-    }
-    if (diagnostic_error) {
-        std::rethrow_exception(diagnostic_error);
     }
 }
 
@@ -240,21 +238,41 @@ void Scheduler::cancel_pending_locked(GraphRun& run,
     }
     reserve_releases(release_after_unlock, releases);
 
-    std::exception_ptr diagnostic_error;
     for (NodeId node = 0; node < run.nodes.size(); ++node) {
         if (is_waiting(run.nodes[node].state)) {
-            finish_node_locked(run, node, NodeState::Cancelled, release_after_unlock);
-            record_locked({{run.id, node}, NodeState::Cancelled, std::chrono::steady_clock::now()},
-                          diagnostic_error);
+            finish_node_locked(run, node, NodeState::Cancelled, &release_after_unlock);
+            events_.record_locked({{run.id, node}, NodeState::Cancelled,
+                                   std::chrono::steady_clock::now()});
         }
     }
-    if (diagnostic_error) {
-        std::rethrow_exception(diagnostic_error);
+}
+
+void Scheduler::abort_run_locked(GraphRun& run, std::optional<NodeId> failed_node,
+                                 const std::exception_ptr& error) noexcept {
+    if (run.state == RunState::Finalizing || run.state == RunState::Finished) {
+        return;
+    }
+    assert(error && (!failed_node || *failed_node < run.nodes.size()));
+    if (!run.infrastructure_error) {
+        run.infrastructure_error = error;
+        run.state = RunState::Cancelling;
+        ready_.erase_run_locked(run.id);
+        for (NodeId node = 0; node < run.nodes.size(); ++node) {
+            if (is_waiting(run.nodes[node].state)) {
+                finish_node_locked(run, node, NodeState::Cancelled, nullptr);
+            }
+        }
+    }
+
+    // Subsequent reports may abandon another running node after the waiting nodes are gone.
+    if (failed_node && run.nodes[*failed_node].state == NodeState::Running) {
+        run.nodes[*failed_node].error = error;
+        finish_node_locked(run, *failed_node, NodeState::Failed, nullptr);
     }
 }
 
 void Scheduler::finish_node_locked(GraphRun& run, NodeId node, NodeState state,
-                                   std::vector<OutputHandle>& release_after_unlock) {
+                                   std::vector<OutputHandle>* release_after_unlock) noexcept {
     auto& execution = run.nodes[node];
     assert(run.remaining_nodes > 0);
     assert((execution.state == NodeState::Running &&
@@ -268,22 +286,13 @@ void Scheduler::finish_node_locked(GraphRun& run, NodeId node, NodeState state,
         auto& remaining_consumers = run.nodes[predecessor].remaining_consumers;
         assert(remaining_consumers > 0);
         // A predecessor has a successor, so its output is intermediate.
-        if (--remaining_consumers == 0 && run.outputs.get_locked(predecessor)) {
-            assert(release_after_unlock.size() < release_after_unlock.capacity());
-            release_after_unlock.push_back(run.outputs.take_locked(predecessor));
+        if (--remaining_consumers == 0 && release_after_unlock && run.outputs.get_locked(predecessor)) {
+            assert(release_after_unlock->size() < release_after_unlock->capacity());
+            release_after_unlock->push_back(run.outputs.take_locked(predecessor));
         }
     }
-}
-
-void Scheduler::record_locked(const Event& event, std::exception_ptr& diagnostic_error) {
-    if (diagnostic_error) {
-        return;
-    }
-    try {
-        events_.record_locked(event);
-    } catch (...) {
-        // Finish the scheduler operation before reporting the diagnostic failure to the caller.
-        diagnostic_error = std::current_exception();
+    if (!release_after_unlock) {
+        events_.mark_incomplete_locked();
     }
 }
 

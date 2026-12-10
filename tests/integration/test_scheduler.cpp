@@ -548,6 +548,66 @@ void test_fanout_queue_order() {
     }
 }
 
+void test_concurrent_abort_and_queue_order() {
+    Fixture f{{}, {}, {}, {0, 1}};
+    const auto graph = snapshot({{}, {}});
+    GraphRun other(2, graph), last(3, graph);
+    const std::array<std::exception_ptr, 2> errors{
+        std::make_exception_ptr(std::runtime_error("first worker")),
+        std::make_exception_ptr(std::runtime_error("second worker"))};
+    {
+        std::lock_guard lock(f.mutex);
+        f.claim_next(0);
+        f.claim_next(1);
+        f.scheduler.start_locked(other);
+        f.scheduler.start_locked(last);
+    }
+    std::promise<void> start;
+    const auto gate = start.get_future().share();
+    std::optional<NodeId> first_report;
+    auto report = [&](NodeId node) {
+        await(gate, "Timed out waiting to report worker fault");
+        std::lock_guard lock(f.mutex);
+        if (!first_report) {
+            first_report = node;
+        }
+        f.scheduler.abort_run_locked(f.run, node, errors[node]);
+    };
+    auto a = std::async(std::launch::async, report, 0);
+    auto b = std::async(std::launch::async, report, 1);
+    start.set_value();
+    await(a, "First worker did not recover");
+    await(b, "Second worker did not recover");
+    a.get();
+    b.get();
+
+    std::lock_guard lock(f.mutex);
+    check(first_report && f.run.infrastructure_error == errors[*first_report] &&
+              f.run.remaining_nodes == 0 && f.run.state == RunState::Cancelling,
+          "Exactly the first report must determine the run error");
+    for (NodeId node : {0, 1}) {
+        check(f.run.nodes[node].state == NodeState::Failed && f.run.nodes[node].error == errors[node] &&
+                  f.run.nodes[node].remaining_consumers == 0, "Each reporting worker settles once");
+    }
+    check(f.run.nodes[2].state == NodeState::Cancelled && f.run.nodes[3].state == NodeState::Cancelled &&
+              !f.scheduler.claim_locked(f.run, 2), "Queued and pending nodes must be cancelled");
+    for (NodeId node : {0, 1}) {
+        for (GraphRun* run : {&other, &last}) {
+            const auto item = f.queue.pop_locked();
+            check(item && item->run == run->id && item->node == node &&
+                      f.scheduler.claim_locked(*run, node), "Abort changed another run's queue order");
+            f.scheduler.complete_locked(*run, node, f.output, {}, f.detached);
+        }
+    }
+    check(f.queue.empty_locked() && !other.infrastructure_error && !last.infrastructure_error &&
+              other.remaining_nodes == 0 && last.remaining_nodes == 0, "Other runs must drain normally");
+    for (auto frozen : {RunState::Finalizing, RunState::Finished}) {
+        other.state = frozen;
+        f.scheduler.abort_run_locked(other, 0, errors[0]);
+        check(other.state == frozen && !other.infrastructure_error, "Frozen run must remain unchanged");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -563,6 +623,7 @@ int main() {
     test_deep_failure_chain();
     test_mixed_runs();
     test_fanout_queue_order();
-    std::cout << "PASS: 12 scheduler scenarios\n";
+    test_concurrent_abort_and_queue_order();
+    std::cout << "PASS: 13 scheduler scenarios\n";
     return EXIT_SUCCESS;
 }

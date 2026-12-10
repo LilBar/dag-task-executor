@@ -12,10 +12,19 @@ namespace {
 
 constexpr auto unarmed = std::numeric_limits<std::size_t>::max();
 thread_local std::size_t allocations_before_failure = unarmed;
+thread_local bool persistent_failure = false;
+thread_local std::size_t rejected_allocations = 0;
 
 struct AllocationFault {
-    explicit AllocationFault(std::size_t count) { allocations_before_failure = count; }
-    ~AllocationFault() { allocations_before_failure = unarmed; }
+    explicit AllocationFault(std::size_t count, bool persistent = false) {
+        allocations_before_failure = count;
+        persistent_failure = persistent;
+        rejected_allocations = 0;
+    }
+    ~AllocationFault() {
+        allocations_before_failure = unarmed;
+        persistent_failure = false;
+    }
 };
 
 }  // namespace
@@ -24,7 +33,10 @@ struct AllocationFault {
 [[gnu::noinline]] void* operator new(std::size_t size) {
     if (allocations_before_failure != unarmed) {
         if (allocations_before_failure == 0) {
-            allocations_before_failure = unarmed;
+            ++rejected_allocations;
+            if (!persistent_failure) {
+                allocations_before_failure = unarmed;
+            }
             throw std::bad_alloc{};
         }
         --allocations_before_failure;
@@ -259,12 +271,18 @@ void test_claim_diagnostic_allocation() {
         for (std::size_t index = 0; index < padding; ++index) {
             candidate.events.record_locked({{candidate.run.id, 0}, NodeState::Ready, {}});
         }
-        if (fails_after(0, [&] { (void)candidate.scheduler.claim_locked(candidate.run, 0); })) {
-            check(candidate.run.nodes[0].state == NodeState::Ready &&
+        bool claimed;
+        {
+            const AllocationFault fault(0);
+            claimed = candidate.scheduler.claim_locked(candidate.run, 0).has_value();
+        }
+        if (candidate.events.incomplete_locked()) {
+            check(claimed && candidate.run.nodes[0].state == NodeState::Running &&
                       candidate.run.remaining_nodes == 1,
-                  "A failed claim diagnostic leaves the popped node unclaimed");
-            check(candidate.scheduler.claim_locked(candidate.run, 0).has_value(),
-                  "Claim retry succeeds");
+                  "A dropped claim event must still commit the claim");
+            candidate.succeed(0);
+            check(candidate.events.incomplete_locked() && !candidate.run.infrastructure_error,
+                  "Logger incompleteness is sticky and does not abort the run");
             return;
         }
     }
@@ -283,7 +301,11 @@ void test_cancellation_diagnostic_allocation(bool root_running) {
             fixture.events.record_locked({{fixture.run.id, 0}, state, {}});
         }
         fixture.begin_cancellation();
-        if (fails_after(0, [&] { fixture.cancel_waiting(); })) {
+        {
+            const AllocationFault fault(0);
+            fixture.cancel_waiting();
+        }
+        if (fixture.events.incomplete_locked()) {
             const auto expected_running = root_running ? 1u : 0u;
             check(fixture.run.remaining_nodes == expected_running &&
                       fixture.run.nodes[0].remaining_consumers == 0,
@@ -316,7 +338,11 @@ void test_completion_diagnostic_allocation() {
         for (std::size_t index = 0; index < padding; ++index) {
             fixture.events.record_locked({{fixture.run.id, 0}, NodeState::Running, {}});
         }
-        if (fails_after(0, [&] { fixture.succeed(0); })) {
+        {
+            const AllocationFault fault(0);
+            fixture.succeed(0);
+        }
+        if (fixture.events.incomplete_locked()) {
             check(fixture.run.remaining_nodes == 2 &&
                       fixture.run.nodes[0].state == NodeState::Succeeded &&
                       fixture.run.nodes[2].remaining_predecessors == 1,
@@ -349,22 +375,230 @@ void test_failure_diagnostic_allocation() {
             const bool threw = fails_after(index, [&] {
                 fixture.scheduler.complete_locked(fixture.run, 1, {}, error, fixture.detached);
             });
-            if (!threw) {
+            if (!threw && !fixture.events.incomplete_locked()) {
                 break;
             }
-            if (fixture.run.nodes[1].state == NodeState::Failed) {
+            if (fixture.events.incomplete_locked()) {
+                check(!threw && !fixture.run.infrastructure_error &&
+                          fixture.run.nodes[1].state == NodeState::Failed,
+                      "Only the task failure is reported when a diagnostic is dropped");
                 check(fixture.run.nodes[1].error == error && fixture.run.remaining_nodes == 0 &&
                           fixture.run.nodes[2].state == NodeState::Skipped &&
                           fixture.run.nodes[3].state == NodeState::Skipped &&
                           fixture.detached.size() == 1,
                       "A failed diagnostic must leave complete failure and release bookkeeping");
-                if (fixture.events.snapshot_locked().size() == before) {
+                if (fixture.events.snapshot_locked().size() < before + 3) {
                     return;
                 }
             }
         }
     }
     check(false, "Could not inject an allocation fault at the first failure event");
+}
+
+// Independently count live nodes and direct consumers from the graph after each report.
+void check_recovery_counts(const GraphRun& run) {
+    std::size_t live = 0;
+    for (NodeId node = 0; node < run.nodes.size(); ++node) {
+        const auto state = run.nodes[node].state;
+        check(state != NodeState::Pending && state != NodeState::Ready, "Waiting node after abort");
+        live += state == NodeState::Running;
+        std::size_t consumers = 0;
+        for (NodeId successor : run.graph->successors(node)) {
+            consumers += run.nodes[successor].state == NodeState::Running;
+        }
+        check(run.nodes[node].remaining_consumers == consumers, "Incorrect live consumer count");
+    }
+    check(run.remaining_nodes == live, "Incorrect live node count");
+}
+
+template <class Operation>
+void recover_from_fault(Fixture& fixture, NodeId node, NodeState expected, Operation operation,
+                        std::size_t successful_allocations = 0) {
+    {
+        const AllocationFault fault(successful_allocations, true);
+        try {
+            operation();
+            check(false, "Expected scheduler operation to throw");
+        } catch (const std::bad_alloc&) {
+            const auto error = std::current_exception();
+            fixture.scheduler.abort_run_locked(fixture.run, node, error);
+            check(fixture.run.infrastructure_error == error, "Lost triggering infrastructure error");
+        }
+        check(rejected_allocations == 1, "Recovery attempted allocation after triggering fault");
+    }
+    check(fixture.run.state == RunState::Cancelling && fixture.run.nodes[node].state == expected &&
+              fixture.queue.empty_locked(), "Fault recovery left work behind");
+    check_recovery_counts(fixture.run);
+}
+
+void test_abort_at_scheduler_faults() {
+    {
+        Fixture f({{}, {0}, {0}});
+        std::lock_guard lock(f.mutex);
+        f.claim(0);
+        f.succeed(0);
+        const auto work = f.queue.pop_locked();
+        check(work && work->node == 1, "Expected a popped consumer");
+        recover_from_fault(f, 1, NodeState::Cancelled, [&] { f.scheduler.claim_locked(f.run, 1); });
+        check(f.run.nodes[2].state == NodeState::Cancelled && f.run.outputs.get_locked(0),
+              "Claim fault must cancel both consumers and retain their input");
+    }
+    {
+        Fixture f(std::vector<std::vector<NodeId>>{{}, {0}});
+        std::lock_guard lock(f.mutex);
+        f.claim(0);
+        f.succeed(0);
+        f.claim(1);
+        recover_from_fault(f, 1, NodeState::Failed, [&] { f.succeed(1); });
+        check(f.detached.empty() && f.run.outputs.get_locked(0) && !f.run.outputs.get_locked(1),
+              "Release reservation fault must preserve the stored input");
+    }
+    {
+        Fixture f({{}, {0}, {1}});
+        const auto task_error = std::make_exception_ptr(std::runtime_error("task"));
+        std::lock_guard lock(f.mutex);
+        f.claim(0);
+        recover_from_fault(f, 0, NodeState::Failed, [&] {
+            f.scheduler.complete_locked(f.run, 0, {}, task_error, f.detached);
+        });
+        check(f.run.nodes[0].error == f.run.infrastructure_error &&
+                  f.run.nodes[1].state == NodeState::Cancelled, "Failure planning abort outcome");
+    }
+    {
+        Fixture f({{}, {0}, {0}});
+        std::lock_guard lock(f.mutex);
+        f.claim(0);
+        // Allow the ready-vector reserve, then fail inside push_batch_locked.
+        recover_from_fault(f, 0, NodeState::Failed, [&] { f.succeed(0); }, 1);
+        check(!f.run.outputs.get_locked(0) && f.run.nodes[1].remaining_predecessors == 1 &&
+                  f.run.nodes[2].remaining_predecessors == 1, "Enqueue rollback before abort");
+    }
+}
+
+void test_abort_and_late_completions(bool logging) {
+    std::weak_ptr<const Output> stored;
+    {
+        Fixture f({{}, {0}, {0}, {0}, {1, 3}, {0}}, logging);
+        const auto infra = std::make_exception_ptr(std::runtime_error("first"));
+        const auto later = std::make_exception_ptr(std::runtime_error("later"));
+        auto producer = std::make_shared<const Output>(17);
+        stored = producer;
+        std::lock_guard lock(f.mutex);
+        f.claim(0);
+        f.scheduler.complete_locked(f.run, 0, producer, {}, f.detached);
+        producer.reset();  // The store is now the only owner.
+        f.claim(1);
+        f.claim(2);
+        f.claim(3);
+        const auto before = f.events.snapshot_locked().size();
+        {
+            const AllocationFault fault(0, true);
+            // Report an already successful node. Three running consumers must keep their claims.
+            f.scheduler.abort_run_locked(f.run, 0, infra);
+            check(f.run.nodes[0].state == NodeState::Succeeded && !f.run.nodes[0].error &&
+                      f.run.remaining_nodes == 3 && f.run.nodes[4].remaining_predecessors == 2 &&
+                      f.run.nodes[4].state == NodeState::Cancelled &&
+                      f.run.nodes[5].state == NodeState::Cancelled, "First abort damaged run state");
+            check_recovery_counts(f.run);
+            f.scheduler.abort_run_locked(f.run, 1, later);
+            f.scheduler.abort_run_locked(f.run, 1, infra);
+            check_recovery_counts(f.run);
+            f.succeed(2);
+            f.scheduler.complete_locked(f.run, 3, {}, later, f.detached);
+            f.succeed(3);
+            f.scheduler.abort_run_locked(f.run, std::nullopt, later);
+            check_recovery_counts(f.run);
+            check(rejected_allocations == 0, "Abort or late completion attempted allocation");
+        }
+        check(f.events.incomplete_locked() == logging && f.events.snapshot_locked().size() == before,
+              "Only enabled emergency diagnostics should mark the log incomplete");
+        check(f.run.infrastructure_error == infra && f.run.nodes[1].error == later &&
+                  f.run.nodes[2].state == NodeState::Succeeded && !f.run.nodes[2].error &&
+                  f.run.nodes[3].state == NodeState::Failed && f.run.nodes[3].error == later,
+              "Late task outcomes and first infrastructure error must survive duplicate reports");
+        check(f.queue.empty_locked() && f.detached.empty() && !f.run.outputs.get_locked(2) &&
+                  !f.run.outputs.get_locked(3) && f.run.outputs.get_locked(0) && !stored.expired(),
+              "Aborted run must retain its store and never publish late outputs");
+    }
+    check(stored.expired(), "Last stored output must be released by run destruction after unlock");
+}
+
+void test_abort_after_task_failure() {
+    enum : NodeId { producer, faulty, join, descendant, running, ready, pending };
+    Fixture fixture({{}, {}, {producer, faulty}, {producer, join}, {producer},
+                     {producer}, {producer, ready}}, true);
+    const auto task_error = std::make_exception_ptr(std::runtime_error("task failed"));
+    const auto infra_error = std::make_exception_ptr(std::bad_alloc{});
+    const auto later_error = std::make_exception_ptr(std::runtime_error("second report"));
+    std::lock_guard lock(fixture.mutex);
+    auto& run = fixture.run;
+    const auto& nodes = run.nodes;
+
+    fixture.claim(producer);
+    fixture.succeed(producer);
+    fixture.claim(faulty);
+    fixture.scheduler.complete_locked(run, faulty, {}, task_error, fixture.detached);
+    fixture.claim(running);
+
+    const auto check_failed_branch = [&] {
+        check(nodes[faulty].state == NodeState::Failed && nodes[faulty].error == task_error,
+              "Ordinary task failure must keep its original exception");
+        for (NodeId node : {join, descendant}) {
+            check(nodes[node].state == NodeState::Skipped && !nodes[node].error &&
+                      nodes[node].remaining_predecessors == 1,
+                  "Skipped descendants must keep their states and dependency counts");
+        }
+    };
+    check_failed_branch();
+    check(run.state == RunState::Active && !run.infrastructure_error && run.remaining_nodes == 3 &&
+              nodes[ready].state == NodeState::Ready && nodes[pending].state == NodeState::Pending &&
+              nodes[producer].remaining_consumers == 3 && nodes[ready].remaining_consumers == 1,
+          "Only the running, ready and pending consumers should survive the task failure");
+
+    const AllocationFault fault(0, true);
+    auto abort_and_check = [&](NodeId reported, const std::exception_ptr& error) {
+        fixture.scheduler.abort_run_locked(run, reported, error);
+        check_failed_branch();
+        check(run.state == RunState::Cancelling && run.infrastructure_error == infra_error &&
+                  run.remaining_nodes == 1 && nodes[running].state == NodeState::Running,
+              "First infrastructure error and surviving worker must be preserved");
+        check(nodes[producer].state == NodeState::Succeeded &&
+                  nodes[producer].remaining_consumers == 1 && fixture.queue.empty_locked(),
+              "Only the running consumer should remain on the shared producer");
+        check(nodes[ready].state == NodeState::Cancelled &&
+                  nodes[ready].remaining_predecessors == 0 &&
+                  nodes[pending].state == NodeState::Cancelled &&
+                  nodes[pending].remaining_predecessors == 1,
+              "Cancel waiting consumers and preserve their dependency counts");
+        check_recovery_counts(run);
+    };
+    abort_and_check(faulty, infra_error);
+    abort_and_check(faulty, later_error);
+    abort_and_check(descendant, later_error);
+    fixture.succeed(running);
+    check_recovery_counts(run);
+    check(run.remaining_nodes == 0 && nodes[running].state == NodeState::Succeeded &&
+              nodes[producer].remaining_consumers == 0 && run.outputs.get_locked(producer),
+          "Only late completion may account for the last consumer of the shared output");
+    check(rejected_allocations == 0, "Recovery after an ordinary task failure attempted allocation");
+}
+
+void test_abort_after_cancellation() {
+    Fixture f({{}, {0}}, true);
+    const auto error = std::make_exception_ptr(std::bad_alloc{});
+    std::lock_guard lock(f.mutex);
+    f.claim(0);
+    f.begin_cancellation();
+    f.cancel_waiting();
+    const AllocationFault fault(0, true);
+    f.scheduler.abort_run_locked(f.run, std::nullopt, error);
+    check(f.run.infrastructure_error == error && f.run.remaining_nodes == 1 &&
+              !f.events.incomplete_locked(), "Escalation without a node transition drops no event");
+    f.succeed(0);
+    check_recovery_counts(f.run);
+    check(f.events.incomplete_locked() && rejected_allocations == 0,
+          "Late completion alone must mark omitted diagnostics without allocating");
 }
 
 }  // namespace
@@ -382,5 +616,10 @@ int main() {
     test_cancellation_diagnostic_allocation(true);
     test_completion_diagnostic_allocation();
     test_failure_diagnostic_allocation();
-    std::cout << "PASS: 11 scheduler fault scenarios\n";
+    test_abort_at_scheduler_faults();
+    test_abort_and_late_completions(true);
+    test_abort_and_late_completions(false);
+    test_abort_after_task_failure();
+    test_abort_after_cancellation();
+    std::cout << "PASS: scheduler allocation, diagnostic and recovery regressions\n";
 }
