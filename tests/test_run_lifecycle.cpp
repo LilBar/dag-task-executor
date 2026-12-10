@@ -1,5 +1,7 @@
+#include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -18,6 +20,44 @@
             return 1;                                                        \
         }                                                                    \
     } while (0)
+
+namespace {
+
+constexpr auto kUnarmed = std::numeric_limits<std::size_t>::max();
+thread_local std::size_t g_allocations_before_failure = kUnarmed;
+
+struct AllocationFault {
+    explicit AllocationFault(std::size_t count) {
+        g_allocations_before_failure = count;
+    }
+    ~AllocationFault() {
+        g_allocations_before_failure = kUnarmed;
+    }
+};
+
+}  // namespace
+
+[[gnu::noinline]] void* operator new(std::size_t size) {
+    if (g_allocations_before_failure != kUnarmed) {
+        if (g_allocations_before_failure == 0) {
+            g_allocations_before_failure = kUnarmed;
+            throw std::bad_alloc{};
+        }
+        --g_allocations_before_failure;
+    }
+    if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
+        return ptr;
+    }
+    throw std::bad_alloc{};
+}
+
+[[gnu::noinline]] void operator delete(void* ptr) noexcept {
+    std::free(ptr);
+}
+
+[[gnu::noinline]] void operator delete(void* ptr, std::size_t) noexcept {
+    std::free(ptr);
+}
 
 using namespace dag;
 
@@ -151,23 +191,31 @@ static int test_event_logger() {
     return 0;
 }
 
-// Bounded attempt to trigger std::bad_alloc inside EventLogger::record_locked()
-// without modifying EventLogger or leaving test hooks in production code.
 static int test_record_locked_alloc_failure() {
     EventLogger logger(true);
     const auto now = std::chrono::steady_clock::now();
-    // Cap iterations so a machine with plenty of RAM doesn't exhaust memory.
-    constexpr std::size_t kMaxPushAttempts = 1000000;
-    for (std::size_t i = 0; i < kMaxPushAttempts; ++i) {
-        logger.record_locked({WorkItem{1, i}, NodeState::Ready, now, std::nullopt});
-        if (logger.incomplete_locked()) {
-            // Once marked incomplete, a subsequent record_locked must not throw
-            // and must keep incomplete_locked() true.
-            logger.record_locked({WorkItem{1, i + 1}, NodeState::Running, now, std::nullopt});
-            CHECK(logger.incomplete_locked());
-            break;
-        }
+
+    // Record one initial event while allocations succeed.
+    logger.record_locked({WorkItem{1, 0}, NodeState::Ready, now, std::nullopt});
+    CHECK(!logger.incomplete_locked());
+    CHECK(logger.snapshot_locked().size() == 1);
+
+    // Force allocation failure on the next record_locked() call.
+    // Must not throw, must drop the event, and must set incomplete_locked() to true.
+    {
+        const AllocationFault fault(0);
+        logger.record_locked({WorkItem{1, 1}, NodeState::Running, now, std::this_thread::get_id()});
     }
+    CHECK(logger.incomplete_locked());
+    CHECK(logger.snapshot_locked().size() == 1);
+
+    // Subsequent logging still works without throwing, while incomplete_locked() stays true.
+    logger.record_locked({WorkItem{1, 2}, NodeState::Succeeded, now, std::this_thread::get_id()});
+    CHECK(logger.incomplete_locked());
+    auto snap = logger.snapshot_locked();
+    CHECK(snap.size() == 2);
+    CHECK(snap[0].work.node == 0);
+    CHECK(snap[1].work.node == 2);
     return 0;
 }
 
