@@ -1,4 +1,3 @@
-
 #pragma once
 #include <deque>
 #include <optional>
@@ -24,8 +23,9 @@ public:
         const std::vector<NodeId>& nodes
     );
 
-    std::optional<WorkItem> pop_locked();
-    void erase_run_locked(RunId run);
+    // Allocation-free and non-throwing operations.
+    std::optional<WorkItem> pop_locked() noexcept;
+    void erase_run_locked(RunId run) noexcept;
     bool empty_locked() const noexcept;
 
 private:

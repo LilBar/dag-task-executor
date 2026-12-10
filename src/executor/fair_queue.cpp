@@ -1,4 +1,3 @@
-
 #include "dag/fair_queue.hpp"
 
 
@@ -64,7 +63,7 @@ void FairQueue::push_batch_locked(
 }
 
 
-std::optional<WorkItem> FairQueue::pop_locked() {
+std::optional<WorkItem> FairQueue::pop_locked() noexcept {
     if (ready_runs_.empty()) {
         return std::nullopt;
     }
@@ -95,7 +94,7 @@ std::optional<WorkItem> FairQueue::pop_locked() {
 
 
 
-void FairQueue::erase_run_locked(RunId run) {
+void FairQueue::erase_run_locked(RunId run) noexcept {
     ready_.erase(run);
     ready_runs_.remove(run);
 }
