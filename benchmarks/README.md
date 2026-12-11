@@ -1,29 +1,225 @@
-# DAG Executor — benchmark methodology and results
+# DAG Task Executor — Non-Functional Requirements
 
-Measurements recorded on 11 December 2026. These are experiments against the production C++ engine, not the browser demo. The targets below identify the tested workload; they are not universal performance guarantees.
+Experimental evaluation of the production C++ DAG executor, recorded on **11 December 2026**. The benchmarks evaluate parallel performance, resource efficiency, scheduling responsiveness, scalability and concurrency correctness independently of the browser demonstration.
 
-## Test environment
+## 1. Results at a glance
 
-- Intel Core Ultra X7 358H, x86-64; 16 logical processors visible to Ubuntu on WSL (Microsoft hypervisor).
-- 7.5 GiB RAM visible to WSL; 2 GiB swap. Host physical core count and RAM are not independently verified.
-- GCC 15.2.0; optimized Release build for benchmarks; separate TSan build for concurrency diagnostics.
-- Exact engine revision and Ubuntu/kernel version: record before final sign-off (see commands below). Do not retroactively label earlier runs with an unverified revision.
+| Requirement | Acceptance target | Measured result | Status |
+| :--- | :--- | :--- | :---: |
+| Parallel speedup (NFR10) | ≥ 5× with 8 workers vs 1 | **7.036×** | Pass |
+| Throughput scalability | ≥ 4× with 8 workers vs 1 | **5.96×** | Pass |
+| Chain overhead (NFR11) | ≤ 20% with 8 workers vs 1 | **1.614%** | Pass |
+| Peak live payload memory (NFR14) | ≤ 8 MiB | **2 MiB** | Pass¹ |
+| Idle CPU consumption (NFR15) | ≤ 5% of one core over 5 s | **0.002678%** | Pass² |
+| Dispatch latency | p95 ≤ 1 ms | **0.047869 ms** | Pass |
+| Large graph execution (NFR12) | 10,000 nodes in ≤ 10 s | **8.737 ms** (chain); **5.719 ms** (diamond) | Pass² |
+| Fair scheduling (NFR08) | Small run dispatched within 2 opportunities | **2nd dispatch** | Pass² |
+| Data-race detection (NFR16) | Zero reported data races under TSan | **9/9 tests passed** (3.32 s) | Suite passed³ |
 
-## Results
+<sub>¹ Conditional on the sink-only output retention policy. ² Pass for the documented working protocol, which differs from the proposed guide protocol. ³ The CTest summary shows no failures; the full diagnostic log must be checked before confirming zero reported races. See Section 5 for scope and limitations.</sub>
 
-| Requirement | Acceptance target and workload | Measured | Status |
-| --- | --- | --- | --- |
-| NFR10 — Speedup | ≥5× vs one worker; 64 independent ~10 ms CPU tasks; 10 trials | 7.036× | Pass |
-| Throughput scaling (additional) | ≥4× vs one worker; 1,000-node fan-out, 20,000 iterations/task | 5.96× | Pass |
-| NFR11 — Chain overhead | ≤20% vs one worker; 64 serial ~10 ms CPU tasks; 10 trials | 1.614% | Pass |
-| NFR14 — Peak tracked payload | ≤8 MiB; 1,000-node chain, 1 MiB/node, 2 workers | 2 MiB | Pass, conditional on sink-only retention policy |
-| Idle CPU (working NFR15 protocol) | ≤5% of one logical core; 8 workers, no tasks, 5 s | 0.002678% | Pass for 5 s |
-| Dispatch latency (additional) | p95 ≤1 ms; 8 workers, no competing queue backlog, 1,000 samples | 0.047869 ms | Pass |
-| Large graph (working NFR12 protocol) | ≤10 s per 10,000-node chain/wide diamond; 2 workers, lightweight tasks | 8.737 ms maximum of the two observations | Pass for tested graphs |
-| Fairness (working NFR08 protocol) | Small run dispatched within next two opportunities; 1 worker, 2 runs | 2nd dispatch | Pass for one trial |
-| NFR16 — Race detection | Zero reported data races in TSan tests | 9/9 tests passed, 3.32 s | Test suite passed; inspect full diagnostic log |
+## 2. Test environment
 
-## Reproduce
+| Hardware / software | Configuration |
+| :--- | :--- |
+| Processor | Intel Core Ultra X7 358H |
+| Architecture and processors | x86-64; 16 logical processors visible to WSL |
+| Memory | 7.5 GiB RAM visible to WSL; 2 GiB swap |
+| Operating system | Ubuntu 26.04.1 LTS (WSL2) |
+| Kernel | `6.18.58.1-microsoft-standard-WSL2` |
+| Compiler | GCC 15.2.0 |
+| Build configurations | Release (performance); ThreadSanitizer (concurrency diagnostics) |
+| Recorded repository revision | `c99e1d65fbfbbd8a8a78a660085dc13a6fc30f5f` |
+
+The recorded revision and OS/kernel details were collected after the experiments. The revision identifies the repository at that point, not necessarily the exact source revision of every earlier run. Host physical core count and total installed RAM were not independently verified.
+
+### Visual overview
+
+![Summary of non-functional requirements and measured benchmark results](results/non_functional_requirements.png)
+
+The results table and scope notes above and below are the authoritative interpretation of the infographic, including the workload-specific qualifications.
+
+## 3. Experimental evaluation
+
+Expand each benchmark for its workload, measurements and interpretation.
+
+<details>
+<summary><strong>3.1 Parallel speedup and chain overhead — calibrated workload</strong></summary>
+
+### Methodology
+
+`bench_calibrated` compares 64 independent tasks and a 64-node chain on the same executor with 1, 2, 4 and 8 workers. Calibration selected 6,087,912 deterministic xorshift iterations per task on this machine, targeting approximately 10 ms of work per node. Each configuration uses one warm-up run and ten measured trials; event logging is disabled. The reported p95 is the maximum of ten samples under the nearest-rank definition.
+
+The one-worker median divided by 64 is 10.053 ms per node for independent tasks and 10.019 ms for the chain. These estimates include scheduling costs.
+
+### Measurements
+
+| Workers | Independent median (ms) | Independent p95 (ms) | Chain median (ms) | Chain p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 643.390 | 650.818 | 641.202 | 659.754 |
+| 2 | 315.132 | 324.154 | 639.894 | 655.217 |
+| 4 | 160.253 | 165.988 | 638.961 | 654.556 |
+| 8 | 91.436 | 93.154 | 651.553 | 669.985 |
+
+- **Speedup:** S₈ = T₁ / T₈ = 643.390 / 91.436 = **7.036×** (target ≥ 5×).
+- **Parallel efficiency:** S₈ / 8 × 100 = **87.95%**.
+- **Chain overhead:** (T₈ / T₁ − 1) × 100 = (651.553 / 641.202 − 1) × 100 = **1.614%** (target ≤ 20%).
+
+### Interpretation
+
+Independent tasks expose parallelism; a chain has no task-level parallelism and therefore cannot benefit from additional workers in the same way. Longer tasks amortize synchronization and dispatch costs. The small deviations from ideal speedup at two and four workers are observations, not evidence of a guaranteed superlinear speedup.
+
+Raw output: [`benchmark_calibrated_results.txt`](results/benchmark_calibrated_results.txt).
+
+</details>
+
+<details>
+<summary><strong>3.2 Throughput scalability and graph structure — short-task workload</strong></summary>
+
+### Methodology
+
+`bench_graph_parallel` uses four 1,000-node DAG shapes (chain, fan-out, diamond and diamond-chain), 20,000 deterministic xorshift iterations per task, and logging disabled. Each configuration reports the median of nine runs. It compares the sequential executor with 1, 2, 4 and 8 workers. Graph construction and pool startup are excluded; parallel timing includes submission through future readiness. Every node must succeed. The benchmark does not report explicit warm-ups or individual sample variability.
+
+### Measurements
+
+Saved run, execution time in milliseconds:
+
+| Graph | Sequential | 1 worker | 2 workers | 4 workers | 8 workers |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Chain | 32.388 | 34.097 | 34.909 | 41.400 | 48.330 |
+| Fan-out | 32.741 | 33.092 | 16.700 | 8.934 | 5.549 |
+| Diamond | 32.932 | 33.861 | 17.044 | 9.064 | 5.674 |
+| Diamond-chain | 32.282 | 33.138 | 29.219 | 32.397 | 35.243 |
+
+For fan-out:
+
+- Sequential-baseline speedup = 32.741 / 5.549 = **5.90×**.
+- Throughput scaling vs one worker = 33.092 / 5.549 = **5.96×** (target ≥ 4×).
+- Eight-worker throughput = 1,000 / 0.005549 ≈ **180,213 tasks/s**.
+
+### Interpretation and workload sensitivity
+
+Fan-out and diamond benefit from many independent tasks. Chains and diamond-chains expose limited parallelism. The short-task chain overhead is **49.22% vs sequential** or **41.74% vs one worker**, exceeding 20%. This preliminary result is retained: the calibrated chain's 1.614% overhead uses a different, longer task workload and a one-worker baseline. It does not erase the short-task result.
+
+Raw output: [`benchmark_parallel_results.txt`](results/benchmark_parallel_results.txt).
+
+</details>
+
+<details>
+<summary><strong>3.3 Memory efficiency — peak live payload memory</strong></summary>
+
+`bench_memory` executes a 1,000-node chain with two workers, logging disabled, and a unique 1 MiB payload per node. Noncopyable payload objects use atomic live/peak counters to track their lifetimes. Removing an output from `OutputStore` does not necessarily destroy it immediately because workers may still hold shared references.
+
+| Measurement | Result |
+| :--- | ---: |
+| Payloads created | 1,000 |
+| Cumulative payload allocation | 1,000 MiB |
+| Peak tracked live payload memory | **2 MiB** |
+| Live memory while retaining final result | 1 MiB |
+| Live memory after cleanup | 0 MiB |
+
+All nodes succeeded. Peak tracked memory meets the ≤ 8 MiB target. The result supports the intermediate-output release mechanism: the current task can retain its predecessor's payload while producing its own. This single run measures tracked payload bytes, not total process RSS, metadata, thread stacks or exact allocator peaks. Sink-only output retention remains subject to professor approval.
+
+Raw output: [`benchmark_memory_results.txt`](results/benchmark_memory_results.txt).
+
+</details>
+
+<details>
+<summary><strong>3.4 Idle CPU consumption — condition-variable waiting</strong></summary>
+
+`bench_idle_cpu` creates an eight-worker executor with logging disabled, waits 500 ms for initialization, submits no tasks and measures a five-second idle interval. Pool startup and shutdown are excluded.
+
+| Measurement | Result |
+| :--- | ---: |
+| Wall-clock time | 5.003260 s |
+| Process CPU time | 0.000134 s |
+| CPU usage relative to one logical core | **0.002678%** |
+
+CPU usage = 100 × 0.000134 / 5.003260 = **0.002678%**, below the 5% target. This supports efficient condition-variable waiting instead of busy polling. One five-second observation; the proposed guide protocol uses ten seconds.
+
+Raw output: [`benchmark_idle_cpu_results.txt`](results/benchmark_idle_cpu_results.txt).
+
+</details>
+
+<details>
+<summary><strong>3.5 Dispatch latency — Ready to Running</strong></summary>
+
+`bench_dispatch` uses eight workers with logging enabled. After 20 warm-up runs, it submits and awaits 1,000 single-node graphs one at a time to avoid competing ready-queue backlog. Required event transitions and successful results are checked before calculating the timestamp difference: L = t(Running) − t(Ready).
+
+| Statistic | Latency (ms) |
+| :--- | ---: |
+| Minimum | 0.000677 |
+| Mean | 0.014348 |
+| Median | 0.007527 |
+| 95th percentile | **0.047869** |
+| Maximum | 0.149525 |
+
+The p95 satisfies the ≤ 1 ms target: at least 950 of the 1,000 measured tasks transitioned to Running within 47.869 µs. This is logged dispatch latency, not the exact instant of callable entry. A saturated ready queue can introduce legitimate waiting; this controlled run does not establish a latency guarantee under load.
+
+Raw output: [`benchmark_dispatch_results.txt`](results/benchmark_dispatch_results.txt).
+
+</details>
+
+<details>
+<summary><strong>3.6 Large graph scalability — 10,000 nodes</strong></summary>
+
+`bench_large_graph` executes a chain and a wide diamond, each with 10,000 nodes, two workers and logging disabled. Each task returns 1 plus the sum of predecessor outputs. Per-node atomic invocation counters check exactly-once execution; all node states and the final output are verified. Timing includes submission through result readiness. Each graph is measured once.
+
+| Shape | Time (s) | Succeeded | Invocation violations | Expected / actual sink |
+| :--- | ---: | ---: | ---: | :--- |
+| Chain | 0.008737 | 10,000 | 0 | 10,000 / 10,000 |
+| Wide diamond | 0.005719 | 10,000 | 0 | 19,997 / 19,997 |
+
+Both graphs meet the ≤ 10 s target. The fixed worker pool handles large numbers of tasks without creating one thread per node or blocking workers on unsatisfied dependencies. This is evidence for the two tested graph shapes and lightweight workload, not for arbitrary 10,000-node graphs.
+
+Raw output: [`benchmark_large_graph_results.txt`](results/benchmark_large_graph_results.txt).
+
+</details>
+
+<details>
+<summary><strong>3.7 Fairness — competing graph runs</strong></summary>
+
+`bench_fairness` uses one worker, a large run with 1,000 independent tasks and a small run with one task. A promise/shared-future gate pauses the first large task while the small run is admitted, making the competing-run scenario controlled and the dispatch order unambiguous.
+
+| Measurement | Result |
+| :--- | ---: |
+| Large tasks started before small task | 2 (including the already-running task) |
+| Small task dispatch position after submission | **2nd** |
+| Successful large-run tasks | 1,000 |
+
+The small run receives its second subsequent dispatch opportunity, meeting the target. FairQueue provides round-robin dispatch between ready runs in this experiment. Fairness concerns dispatch opportunities, not equal execution durations or preemption of running tasks. One trial demonstrates the controlled case, not general starvation freedom or per-node invocation counting.
+
+Raw output: [`benchmark_fairness_results.txt`](results/benchmark_fairness_results.txt).
+
+</details>
+
+<details>
+<summary><strong>3.8 Concurrency correctness — ThreadSanitizer</strong></summary>
+
+All nine registered CTest executables passed in the TSan configuration:
+
+| Test | Status |
+| :--- | :---: |
+| `test_fair_queue` | Pass |
+| `test_fair_queue_faults` | Pass |
+| `test_graph` | Pass |
+| `test_run_lifecycle` | Pass |
+| `test_graph_parallel` | Pass |
+| `test_scheduler` | Pass |
+| `test_scheduler_faults` | Pass |
+| `test_executor` | Pass |
+| `test_executor_faults` | Pass |
+
+**Total: 9/9 passed; 0 failed; 3.32 s.** The recorded CTest summary contains no race reports. Because `--output-on-failure` hides output from successful tests, inspect the full log before confirming zero reported races. Sanitizers detect issues in exercised executions, not all possible schedules. Sanitized durations are not used as performance measurements.
+
+Raw output: [`threadsanitizer_results.txt`](results/threadsanitizer_results.txt).
+
+</details>
+
+## 4. Reproduction instructions
+
+<details>
+<summary><strong>Build and run the benchmarks</strong></summary>
 
 From the repository root in Ubuntu/WSL:
 
@@ -33,7 +229,7 @@ cmake --preset release
 cmake --build --preset release --parallel
 ```
 
-The integration parallel benchmark is not automatically discovered by the top-level benchmark glob. Build it manually against the actual production library:
+The integration parallel benchmark is not automatically discovered by the top-level benchmark glob. Compile it against the production library:
 
 ```bash
 g++ -std=c++17 -O3 -DNDEBUG -pthread -Iinclude \
@@ -53,70 +249,51 @@ timeout 30s ./build/release/benchmarks/bench_large_graph
 timeout 30s ./build/release/benchmarks/bench_fairness
 ```
 
-Raw terminal summaries are stored in [`results/`](results/). Benchmarks are not run by CTest. Preserve failed or preliminary measurements rather than replacing them with a better run without explanation.
+Inspect the printed PASS/FAIL lines as well as exit codes: the current calibrated benchmark returns zero even if a printed target is missed. Benchmarks are not executed by CTest. Recorded terminal summaries are available in [`results/`](results/). Preserve failed and preliminary observations alongside subsequent runs.
 
-## Performance and overhead
+</details>
 
-`bench_graph_parallel` uses four 1,000-node DAG shapes, 20,000 deterministic xorshift iterations per task, logging disabled, and the median of nine runs per configuration. It compares the sequential executor with 1, 2, 4 and 8 workers. Graph construction and pool startup are excluded; submission through future readiness is included for parallel runs. All nodes must succeed. No explicit warm-ups or individual sample variation are reported by this preliminary benchmark.
-
-Saved run (milliseconds):
-
-| Graph | Sequential | 1 worker | 2 workers | 4 workers | 8 workers |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Chain | 32.388 | 34.097 | 34.909 | 41.400 | 48.330 |
-| Fan-out | 32.741 | 33.092 | 16.700 | 8.934 | 5.549 |
-| Diamond | 32.932 | 33.861 | 17.044 | 9.064 | 5.674 |
-| Diamond-chain | 32.282 | 33.138 | 29.219 | 32.397 | 35.243 |
-
-Fan-out speedup vs sequential = 32.741/5.549 = 5.90×; scaling vs one worker = 33.092/5.549 = 5.96×. Throughput at eight workers = 1,000/0.005549 ≈ 180,213 tasks/s. Short-task chain overhead is 49.22% vs sequential or 41.74% vs one worker. The short-task workload does not meet a 20% overhead target. Its result is retained as a workload sensitivity observation, not replaced by the calibrated test.
-
-`bench_calibrated` uses 64 independent nodes or a 64-node chain; 6,087,912 iterations per node were selected by calibration on this machine. One warm-up and ten timed runs per configuration; median and nearest-rank p95 (maximum with ten samples). Event logging disabled. The measured one-worker mean time per node was 10.053 ms for independent tasks and 10.019 ms for the chain.
-
-| Workers | Independent median / p95 (ms) | Chain median / p95 (ms) |
-| ---: | ---: | ---: |
-| 1 | 643.390 / 650.818 | 641.202 / 659.754 |
-| 2 | 315.132 / 324.154 | 639.894 / 655.217 |
-| 4 | 160.253 / 165.988 | 638.961 / 654.556 |
-| 8 | 91.436 / 93.154 | 651.553 / 669.985 |
-
-Speedup S8 = T1/T8 = 7.036×; parallel efficiency S8/8 = 87.95%. Chain overhead = 100(T8/T1 − 1) = 1.614%. A chain has no task-level parallelism; longer tasks amortize synchronization and dispatch costs. The benchmark reports PASS/FAIL per shape; inspect those lines (the current program returns zero even when a printed target is missed).
-
-## Memory, idle CPU, responsiveness
-
-- `bench_memory`: 1,000 unique 1 MiB payloads, chain, two workers, logging off. Noncopyable payloads are tracked with atomic live/peak counters; shared ownership means release from OutputStore alone does not prove destruction. Peak 2 MiB, final retained sink 1 MiB, cleanup 0 MiB. All nodes succeeded. Measures tracked payload bytes, not RSS, metadata or exact allocator peaks. One run.
-- `bench_idle_cpu`: eight workers, 500 ms initialization settling, no tasks, logging off, five-second idle interval. CPU usage = 100 × process CPU seconds / wall seconds = 100 × 0.000134/5.003260 = 0.002678% of one core. One run; pool construction and shutdown excluded.
-- `bench_dispatch`: eight workers, logging on, 20 warm-up and 1,000 measured single-node submissions, each awaited before the next. Checks required event transitions and successful results. Ready-to-Running timestamp difference measures logged dispatch latency, not callable entry. Min/mean/median/p95/max in ms: 0.000677 / 0.014348 / 0.007527 / 0.047869 / 0.149525. One controlled run; not a latency guarantee under saturation.
-
-## Large graph and fairness
-
-`bench_large_graph`: two workers, logging off, 10,000 nodes per graph, task returns 1 + sum of predecessor outputs. Per-node atomic invocation counters verify exactly once; all node states and final output checked. Times cover submission through result readiness. Each graph measured once.
-
-| Shape | Time (s) | Succeeded | Invocation violations | Expected / actual sink |
-| --- | ---: | ---: | ---: | ---: |
-| Chain | 0.008737 | 10,000 | 0 | 10,000 / 10,000 |
-| Wide diamond | 0.005719 | 10,000 | 0 | 19,997 / 19,997 |
-
-`bench_fairness`: one worker, 1,000 independent tasks in large run, one task in small run. A promise/shared_future gate pauses the first large task while the small run is admitted. The small task observes two large invocations, including the already-running one; thus it receives the second subsequent dispatch. All 1,000 large tasks succeeded. One trial demonstrates controlled round-robin dispatch, not general starvation freedom or per-node invocation counting.
-
-## Concurrency diagnostics
+<details>
+<summary><strong>Run concurrency diagnostics and record provenance</strong></summary>
 
 ```bash
 cmake --preset tsan
 cmake --build --preset tsan --parallel
 ctest --preset tsan --output-on-failure
-# Inspect successful-test output too:
+# Check the full log, including successful tests:
 grep -nE 'WARNING: ThreadSanitizer|FATAL: ThreadSanitizer|SUMMARY: ThreadSanitizer' \
     build/tsan/Testing/Temporary/LastTest.log
 ```
 
-The recorded suite passed all nine executables: fair queue, fair queue faults, graph, run lifecycle, graph parallel, scheduler, scheduler faults, executor, executor faults. Total wall time 3.32 seconds. The CTest summary contains no race reports, but `--output-on-failure` suppresses successful-test output; inspect the full log before concluding zero reported races. Sanitizers detect exercised failures, not all possible schedules. Do not use sanitized execution times as performance measurements.
+For subsequent validation runs, capture revision, working-tree status and environment:
 
-## Scope and remaining sign-off
+```bash
+git rev-parse HEAD
+git status --short
+cat /etc/os-release
+uname -r
+lscpu
+free -h
+g++ --version
+```
 
-The working protocols differ from several proposed guide protocols. Exact guide NFR08 requests 100 fairness trials; NFR12 requests a seeded sparse graph (≤30,000 edges), eight workers, no-op tasks and maximum of ten trials; NFR15 requests ten seconds of idle observation. NFR13 requires 100% eligible releases including failed, skipped and cancelled consumers; the chain benchmark alone does not establish that. Sink-only retention (successful sink outputs plus every node's state/error) remains subject to professor approval. The existing integration README includes historical experiments with temporary substitutes; those are not the source of the measurements above.
+</details>
 
-Record provenance for the current validation run using `git rev-parse HEAD`, `git status --short`, `cat /etc/os-release`, `uname -r`, `lscpu`, `free -h` and `g++ --version`. Check the actual measured source revisions and note any differences from earlier runs. Results above were transcribed from the recorded terminal outputs; no additional executions were performed while drafting this README.
+## 5. Scope and limitations
 
-## Non-Functional Requirements — Results Overview
+The reported results correspond to the tested workloads, not universal guarantees. The working protocols differ from some proposed acceptance protocols in the project guide:
 
-![Non-functional requirements validation](results/non_functional_requirements.png)
+| Guide requirement | Current evidence / remaining qualification |
+| :--- | :--- |
+| NFR08 — fairness | One controlled trial; the guide proposes 100 trials. |
+| NFR12 — large graphs | Two 10,000-node graph shapes with two workers, one trial each. The guide proposes a seeded sparse graph (≤ 30,000 edges), eight workers, no-op tasks and the maximum of ten trials. |
+| NFR13 — eligible output release | Successful-chain release is demonstrated; this benchmark alone does not establish 100% eligible releases including failed, skipped and cancelled consumers. |
+| NFR14 — memory | The measured peak supports the current sink-only retention policy, which remains subject to professor approval. |
+| NFR15 — idle CPU | Five seconds measured; the guide proposes ten seconds. |
+| NFR16 — race detection | 9/9 tests passed; full successful-test diagnostic output still needs confirmation. |
+
+The historical [`integration/README.md`](integration/README.md) includes experiments with temporary component substitutes; those are not the source of the measurements in this README. Results are transcribed from the recorded terminal outputs, not additional executions performed while drafting this document.
+
+## 6. Conclusion
+
+The production executor meets the numerical performance and resource-efficiency targets under the documented workloads. The calibrated experiments show strong parallel speedup for independent tasks and low overhead for long chained tasks. The memory, dispatch, idle CPU, large-graph and fairness experiments demonstrate the intended scheduling and resource-management behavior in their tested configurations. The ThreadSanitizer suite passed all nine registered tests, with full-log confirmation and the guide-specific qualifications noted above.
