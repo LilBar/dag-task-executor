@@ -192,5 +192,3 @@ If an output is released, we cannot also return it.
 
 *Proof: Lilit's document, NFR10: 7.036×*
 
-**If he asks why the demo shows a smaller speedup:**
-> "It is another machine and another kind of work. The demo tasks use a lot of memory, and each one becomes slower when four run together. Lilit's benchmark tasks only compute."
