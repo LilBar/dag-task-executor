@@ -116,3 +116,7 @@ The recorded suite passed all nine executables: fair queue, fair queue faults, g
 The working protocols differ from several proposed guide protocols. Exact guide NFR08 requests 100 fairness trials; NFR12 requests a seeded sparse graph (≤30,000 edges), eight workers, no-op tasks and maximum of ten trials; NFR15 requests ten seconds of idle observation. NFR13 requires 100% eligible releases including failed, skipped and cancelled consumers; the chain benchmark alone does not establish that. Sink-only retention (successful sink outputs plus every node's state/error) remains subject to professor approval. The existing integration README includes historical experiments with temporary substitutes; those are not the source of the measurements above.
 
 Record provenance for the current validation run using `git rev-parse HEAD`, `git status --short`, `cat /etc/os-release`, `uname -r`, `lscpu`, `free -h` and `g++ --version`. Check the actual measured source revisions and note any differences from earlier runs. Results above were transcribed from the recorded terminal outputs; no additional executions were performed while drafting this README.
+
+## Non-Functional Requirements — Results Overview
+
+![Non-functional requirements validation](results/non_functional_requirements.png)
