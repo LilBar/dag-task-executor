@@ -1,0 +1,22 @@
+Graph: Chain
+Nodes: 10000
+Workers: 2
+Succeeded tasks: 10000
+Execution count violations: 0
+Expected output: 10000
+Actual output: 10000
+Execution time: 0.008737 s
+Target: <= 10.000000 s
+Result: PASS
+
+Graph: Wide diamond
+Nodes: 10000
+Workers: 2
+Succeeded tasks: 10000
+Execution count violations: 0
+Expected output: 19997
+Actual output: 19997
+Execution time: 0.005719 s
+Target: <= 10.000000 s
+Result: PASS
+

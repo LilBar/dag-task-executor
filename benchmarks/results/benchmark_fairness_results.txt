@@ -1,0 +1,8 @@
+Workers: 1
+Large graph nodes: 1000
+Small graph nodes: 1
+Large tasks started before small task: 2
+Small task dispatch position after submission: 2
+Large graph succeeded tasks: 1000
+Target dispatch position: <= 2
+Result: PASS
