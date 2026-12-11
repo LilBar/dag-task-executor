@@ -1,0 +1,10 @@
+Workers: 8
+Warm-up runs: 20
+Measured samples: 1000
+Minimum latency: 0.000677 ms
+Average latency: 0.014348 ms
+Median latency: 0.007527 ms
+P95 latency: 0.047869 ms
+Maximum latency: 0.149525 ms
+Target: <= 1.000000 ms
+Result: PASS
