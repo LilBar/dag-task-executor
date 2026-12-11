@@ -34,4 +34,7 @@ browser draws it    <------------------- JSON --------------------  C++ program,
 
 - Every time shown is the median of 7 runs. Sequential, 1 worker and N workers take turns.
 - Plug in the laptop and close other programs: on battery, times vary by 25% or more.
-- The limit is the time with 1 worker divided by the critical path of that run.
+- The speedup and its limit are both relative to the sequential time. The limit is an estimate:
+  its critical path is measured in a run with 1 worker.
+- If the executor had to drop an event, the page says that the log is incomplete and shows no
+  replay, timeline or critical path.

@@ -41,8 +41,9 @@ function fill(element, attributes, children) {
   return element;
 }
 
-const formatMs = (ms) => `${ms.toFixed(ms < 1 ? 2 : 1)} ms`;
-const formatTimes = (x) => `${x.toFixed(2)}×`;
+// A value that the event log does not hold is null or undefined.
+const formatMs = (ms) => (ms == null ? 'unavailable' : `${ms.toFixed(ms < 1 ? 2 : 1)} ms`);
+const formatTimes = (x) => (x == null ? 'unavailable' : `${x.toFixed(2)}×`);
 
 const SCENARIO_NAMES = {
   log: 'Log analysis pipeline', chain: 'Chain', fanout: 'Wide fan-out',
@@ -56,6 +57,7 @@ const app = {
   history: [],        // history[node]: the events of that task.
   dependents: [],     // dependents[node]: the tasks that wait for it.
   endTime: 0,         // Time of the last event, in ms.
+  canReplay: false,   // False if the graph was rejected, or if its event log is incomplete.
   time: 0,            // Where the replay is now, in ms.
   playing: false,
   selected: null,     // The task shown in the side panel.
@@ -157,6 +159,7 @@ function showRun(run) {
   const events = run.events || [];
   app.history = run.nodes.map(() => []);
   for (const event of events) app.history[event.node].push(event);
+  app.canReplay = run.validation.ok && run.trace_complete && run.nodes.every(hasFullHistory);
   app.endTime = events.length ? events[events.length - 1].t_ms : 0;
 
   const settings = run.validation.ok
@@ -166,7 +169,7 @@ function showRun(run) {
   byId('cycle-banner').hidden = run.validation.ok;
   byId('cycle-text').textContent = run.validation.error || '';
   byId('slider').max = app.endTime || 1;
-  byId('slider').disabled = byId('play').disabled = !run.validation.ok;
+  byId('slider').disabled = byId('play').disabled = !app.canReplay;
 
   drawGraph();
   drawTimeline();
@@ -174,9 +177,17 @@ function showRun(run) {
   drawResults();
   drawTask();
   openTab('side', 'results');
-  if (run.validation.ok) play();
+  if (app.canReplay) play();
   else updateReplay();
 }
+
+// Are all the events of this task in the log? The C++ program checks it too.
+function hasFullHistory(task) {
+  const expected = didRun(task) ? `ready,running,${task.state}` : task.state;
+  return app.history[task.id].map((event) => event.state).join() === expected;
+}
+
+const didRun = (task) => task.state === 'succeeded' || task.state === 'failed';
 
 // ---------------------------------------------------------------------------
 // 4. Graph
@@ -347,7 +358,8 @@ function markAll(className, id) {
 function describeTask(id) {
   const task = app.run.nodes[id];
   if (!app.run.validation.ok) return `${task.name}\nnever ran: the graph was rejected`;
-  if (task.worker === null) return `${task.name}\n${task.state}, never ran`;
+  if (!didRun(task)) return `${task.name}\n${task.state}, never ran`;
+  if (!app.canReplay) return `${task.name}\n${task.state}\ntimes unavailable: incomplete event log` + (task.error ? `\nerror: ${task.error}` : '');
   return `${task.name}\n${task.state}, worker ${task.worker}\nstarted at ${formatMs(task.start_ms)}, took ` +
     formatMs(task.duration_ms) + (task.error ? `\nerror: ${task.error}` : '');
 }
@@ -383,6 +395,11 @@ function drawTimeline() {
   if (!app.run.validation.ok) {
     box.replaceChildren(html('p', { class: 'empty' },
       'Nothing ran. The graph was rejected before any worker could start a task.'));
+    return;
+  }
+  if (!app.canReplay) {
+    box.replaceChildren(html('p', { class: 'empty' },
+      'Timeline unavailable: the event log of this run is incomplete.'));
     return;
   }
   const { workers, nodes, critical_path } = app.run;
@@ -427,7 +444,9 @@ function drawTimeline() {
 // ---------------------------------------------------------------------------
 
 // The state of a task at a given time is the state of its last event before that time.
+// Without a replay, it is always the final state, which comes from the Result and not from the log.
 function stateAt(node, time) {
+  if (!app.canReplay) return app.run.nodes[node].state;
   let state = 'pending';
   for (const event of app.history[node]) if (event.t_ms <= time) state = event.state;
   return state;
@@ -458,7 +477,7 @@ function updateReplay() {
     playhead.setAttribute('x2', timelineX(time));
   }
   byId('slider').value = time;
-  byId('clock').textContent = run.validation.ok ? `${time.toFixed(1)} / ${formatMs(app.endTime)}` : '–';
+  byId('clock').textContent = app.canReplay ? `${time.toFixed(1)} / ${formatMs(app.endTime)}` : '–';
   byId('play').textContent = app.playing ? '❚❚' : '▶';
   byId('play').setAttribute('aria-label', app.playing ? 'Pause' : 'Play');
 
@@ -520,7 +539,9 @@ function hardwareText({ cpu_cores, hardware_threads }) {
   return cpu_cores ? `${cpu_cores} cores, ${hardware_threads} threads` : `${hardware_threads} threads`;
 }
 
+// ok is null when the event log is incomplete: the check then proves nothing.
 function checkBadge(ok, text) {
+  if (ok === null) return html('div', { class: 'check unknown' }, html('b', {}, '?'), `${text}: not verified`);
   return html('div', { class: ok ? 'check' : 'check bad' }, html('b', {}, ok ? '✓' : '✗'), text);
 }
 
@@ -558,7 +579,12 @@ function drawResults() {
   const details = html('details', {}, html('summary', {}, 'Topological order'),
     html('p', { class: 'order' }, run.topological_order.map((id) => run.nodes[id].name).join(' → ')));
 
+  // The checks that rely on the event log prove nothing if it is incomplete.
+  const fromLog = (ok) => (ok && !app.canReplay ? null : ok);
+
   box.replaceChildren(
+    ...(app.canReplay ? [] : [html('div', { class: 'check unknown' }, html('b', {}, '!'),
+      'Incomplete event log. Replay, timeline and critical path are unavailable. Run times and final task states are still valid.')]),
     html('div', { class: 'hero' }, html('b', {}, formatTimes(timing.speedup)),
       html('span', {}, `speedup with ${run.workers} ${plural}`)),
     html('p', { class: 'note' }, 'compared with sequential execution'),
@@ -571,9 +597,9 @@ function drawResults() {
 
     html('dl', { class: 'facts' },
       ...fact('1 worker vs sequential', formatTimes(timing.one_worker_speedup)),
-      ...fact('Limit from critical path', formatTimes(timing.limit)),
+      ...fact('Estimated limit, critical path', formatTimes(timing.limit)),
       ...fact('Critical path, 1 worker', formatMs(critical_path.one_worker_ms)),
-      ...fact('Critical path, this run', formatMs(critical_path.ms)),
+      ...fact('Critical path, this run', formatMs(app.canReplay ? critical_path.ms : null)),
       ...fact('CPU', hardwareText(run))),
     ...(run.cpu_cores && run.workers > run.cpu_cores ? [html('p', { class: 'note', style: 'margin-top:8px' },
       `${run.workers} workers share ${run.cpu_cores} physical cores, so each task runs slower than with 1 worker.`)] : []),
@@ -581,8 +607,8 @@ function drawResults() {
     ...noiseWarning(timing),
 
     html('h3', {}, 'Checks on every parallel run'),
-    checkBadge(checks.parents_first, 'Started after all parents'),
-    checkBadge(checks.ran_once, 'Each task ran exactly once'),
+    checkBadge(fromLog(checks.parents_first), 'Started after all parents'),
+    checkBadge(fromLog(checks.event_sequence), 'One start and one end event per executed task'),
     checkBadge(checks.same_result, 'Same result as sequential'),
     details);
 }
@@ -617,19 +643,24 @@ function taskSteps(id) {
       ['Member 4: outputs and event log', 'EventLogger', 'Not reached.'],
     ];
   }
-  const timeOf = (state) => app.history[id].find((event) => event.state === state)?.t_ms;
-  const end = app.history[id][app.history[id].length - 1].t_ms;
+  // Without a replay, no time of this log can be trusted: it may even miss its first event.
+  const at = (state) => {
+    const event = app.canReplay && app.history[id].find((item) => item.state === state);
+    return event ? `at ${formatMs(event.t_ms)}` : '(time unavailable)';
+  };
   const skipped = task.state === 'skipped';
   return [
     ['Member 1: validation', 'Graph::validate()',
       `Checked the graph. This task is number ${topological_order.indexOf(id) + 1} of ${nodes.length} in topological order.`],
     ['Member 2: ready queue', task.deps.length ? 'Scheduler::complete_locked()' : 'Scheduler::start_locked()',
-      skipped ? `Skipped at ${formatMs(end)}, because ${failedAncestor(id)} failed.`
-              : `${task.deps.length ? 'Last dependency finished' : 'No dependencies'}: ready at ${formatMs(timeOf('ready'))}.`],
+      skipped ? `Skipped ${at('skipped')}, because ${failedAncestor(id)} failed.`
+              : `${task.deps.length ? 'Last dependency finished' : 'No dependencies'}: ready ${at('ready')}.`],
     ['Member 3: workers', 'DAGExecutor::worker_loop()',
-      skipped ? 'No worker ran it.' : `Worker ${task.worker} started it at ${formatMs(task.start_ms)}.`],
+      skipped ? 'No worker ran it.'
+              : app.canReplay ? `Worker ${task.worker} started it at ${formatMs(task.start_ms)}.`
+                              : 'A worker ran it. Which one, and when, is unavailable.'],
     ['Member 4: outputs and event log', task.state === 'succeeded' ? 'OutputStore, EventLogger' : 'GraphRun, EventLogger',
-      `Recorded “${task.state}” at ${formatMs(end)}.`],
+      app.canReplay ? `Recorded “${task.state}” ${at(task.state)}.` : `Final state “${task.state}”. The event log is incomplete.`],
   ];
 }
 
@@ -640,7 +671,8 @@ function drawTask() {
     return;
   }
   const task = app.run.nodes[app.selected];
-  const ran = task.worker !== null;
+  const ran = didRun(task);
+  const recorded = (text) => (!ran ? '–' : app.canReplay ? text : 'unavailable');
   const chips = (ids) => html('div', { class: 'chips' }, ...(ids.length
     ? ids.map((id) => html('button', { type: 'button', onclick: () => selectTask(id) }, app.run.nodes[id].name))
     : [html('span', { class: 'muted' }, 'none')]));
@@ -649,9 +681,9 @@ function drawTask() {
     html('div', { class: 'task-title' }, html('b', {}, task.name), html('span', { id: 'task-state' })),
     ...(task.error ? [html('div', { class: 'error-box' }, `Error: ${task.error}`)] : []),
     html('dl', { class: 'facts' },
-      ...fact('Worker', ran ? task.worker : 'never ran'),
-      ...fact('Started at', ran ? formatMs(task.start_ms) : '–'),
-      ...fact('Duration', ran ? formatMs(task.duration_ms) : '–')),
+      ...fact('Worker', ran ? recorded(task.worker) : 'never ran'),
+      ...fact('Started at', recorded(formatMs(task.start_ms))),
+      ...fact('Duration', recorded(formatMs(task.duration_ms)))),
     html('h3', {}, 'Dependencies'), chips(task.deps),
     html('h3', {}, 'Dependents'), chips(app.dependents[task.id]),
     html('h3', {}, 'Whose code handles it'),
@@ -681,6 +713,12 @@ function updateTask() {
 // 9. Compare: four real runs, with 1, 2, 4 and 8 workers
 // ---------------------------------------------------------------------------
 
+// A comparison belongs to the settings it was made with.
+function clearCompare() {
+  byId('compare-text').textContent = '';
+  byId('compare-body').replaceChildren();
+}
+
 async function runCompare() {
   if (app.busy) return;
   const { scenario, fail } = chosenSettings();
@@ -688,7 +726,7 @@ async function runCompare() {
   const runs = [];
   pause();
   byId('error').hidden = true;
-  byId('compare-body').replaceChildren();
+  clearCompare();
   setBusy(true, byId('compare-run'));
   try {
     for (const workers of [1, 2, 4, 8]) {
@@ -705,8 +743,8 @@ async function runCompare() {
 }
 
 function drawCompare(runs) {
-  const limit = runs[0].timing.limit;  // From the request with 1 worker.
-  const highest = Math.max(limit, ...runs.map((run) => run.timing.speedup)) * 1.15;
+  const limit = runs[0].timing.limit;  // From the request with 1 worker. null: not known.
+  const highest = Math.max(limit ?? 0, ...runs.map((run) => run.timing.speedup)) * 1.15;
   const left = 46, width = 560, bottom = 118, top = 6;
   const y = (speedup) => bottom - (speedup / highest) * (bottom - top);
 
@@ -728,8 +766,8 @@ function drawCompare(runs) {
       svg('text', { x: x + barWidth / 2, y: y(speedup) + (fits ? 17 : -5), 'text-anchor': 'middle', style: fits ? 'fill:#06122a;font-weight:650' : '' }, formatTimes(speedup)),
       svg('text', { x: x + barWidth / 2, y: bottom + 19, 'text-anchor': 'middle' }, `${run.workers} worker${run.workers > 1 ? 's' : ''}`));
   });
-  chart.append(svg('line', { class: 'limit', x1: left, x2: width, y1: y(limit), y2: y(limit) }),
-    svg('text', { x: left + 6, y: y(limit) - 6 }, `Critical-path limit ${formatTimes(limit)}`));
+  if (limit !== null) chart.append(svg('line', { class: 'limit', x1: left, x2: width, y1: y(limit), y2: y(limit) }),
+    svg('text', { x: left + 6, y: y(limit) - 6 }, `Estimated critical-path limit ${formatTimes(limit)}`));
 
   const cell = (value) => html('td', {}, value);
   const table = html('table', {},
@@ -750,8 +788,9 @@ function drawLog() {
     byId('log').replaceChildren(html('p', { class: 'empty' }, 'No events: the graph was rejected before execution.'));
     return;
   }
-  byId('log').replaceChildren(html('ol', {}, ...run.events.map((event) =>
-    html('li', { 'data-time': event.t_ms, onclick: () => seek(event.t_ms) },
+  const warning = app.canReplay ? [] : [html('p', { class: 'empty' }, 'Incomplete: some events are missing, so this log cannot be replayed.')];
+  byId('log').replaceChildren(...warning, html('ol', {}, ...run.events.map((event) =>
+    html('li', { 'data-time': event.t_ms, onclick: () => { if (app.canReplay) seek(event.t_ms); } },
       html('span', {}, formatMs(event.t_ms)),
       html('span', {}, run.nodes[event.node].name),
       html('span', { class: event.state }, event.state + (event.worker ? `, worker ${event.worker}` : ''))))));
@@ -761,10 +800,10 @@ function updateLog() {
   if (byId('log').hidden) return;
   let latest = null;
   for (const line of document.querySelectorAll('#log li')) {
-    const past = Number(line.dataset.time) <= app.time;
+    const past = !app.canReplay || Number(line.dataset.time) <= app.time;
     line.classList.toggle('past', past);
     line.classList.remove('latest');
-    if (past) latest = line;
+    if (past && app.canReplay) latest = line;
   }
   if (latest) latest.classList.add('latest');
 }
@@ -817,14 +856,14 @@ function updateParts() {
   const recent = (run.events || []).filter((event) => event.t_ms <= time && event.t_ms > time - visibleMs);
   const recently = (...states) => recent.some((event) => states.includes(event.state));
   const running = run.nodes.some((task) => stateAt(task.id, time) === 'running');
-  const active = [
+  const active = run.validation.ok && !app.canReplay ? [] : [
     !run.validation.ok || time < visibleMs,       // Validation happens just before the run.
     recently('ready', 'skipped'),
     running,
     recently('succeeded', 'failed', 'skipped'),
   ];
   for (const element of document.querySelectorAll('[data-part]')) {
-    element.classList.toggle('active', active[element.dataset.part]);
+    element.classList.toggle('active', Boolean(active[element.dataset.part]));
   }
 }
 
@@ -847,7 +886,12 @@ for (const button of document.querySelectorAll('[data-tab]')) {
     openTab(button.closest('[data-tabs]').dataset.tabs, button.dataset.tab));
 }
 byId('controls').addEventListener('submit', runScenario);
-byId('controls').addEventListener('change', () => { byId('run').classList.add('changed'); updateControls(); });
+byId('controls').addEventListener('change', (event) => {
+  byId('run').classList.add('changed');
+  // The number of workers does not matter: a comparison always runs all four.
+  if (event.target.name !== 'workers') clearCompare();
+  updateControls();
+});
 byId('compare-run').addEventListener('click', runCompare);
 byId('error-close').addEventListener('click', () => { byId('error').hidden = true; });
 byId('show-critical').addEventListener('change', (event) =>

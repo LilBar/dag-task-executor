@@ -37,6 +37,13 @@ ALLOWED = {
     "fail": {"0", "1"},
 }
 
+# What the page needs from the C++ program, and the type of each field.
+REQUIRED = {"scenario": str, "validation": dict, "nodes": list, "edges": list,
+            "hardware_threads": int}
+# Only if the graph was accepted.
+REQUIRED_AFTER_RUN = {"workers": int, "topological_order": list, "events": list, "timing": dict,
+                      "checks": dict, "critical_path": dict, "trace_complete": bool}
+
 # One run at a time: two runs at once would slow each other down and give wrong times.
 run_lock = threading.Lock()
 
@@ -78,6 +85,17 @@ def cpu_info():
     return info
 
 
+def is_run(data):
+    """Does this JSON have the fields that the page reads?"""
+    def has(fields):
+        return all(isinstance(data.get(name), kind) for name, kind in fields.items())
+
+    if not isinstance(data, dict) or not has(REQUIRED):
+        return False
+    accepted = data["validation"].get("ok")
+    return accepted is False or (accepted is True and has(REQUIRED_AFTER_RUN))
+
+
 def run_backend(values):
     """Runs the C++ program and returns its JSON as a dictionary, or raises ApiError."""
     if not BINARY.is_file() or not os.access(BINARY, os.X_OK):
@@ -101,6 +119,9 @@ def run_backend(values):
         data = json.loads(done.stdout)
     except ValueError as error:
         raise ApiError(500, f"the C++ program did not print JSON — {BUILD_HELP}") from error
+    if not is_run(data):
+        raise ApiError(500, f"the C++ program printed unexpected JSON — if it is out of date, "
+                            f"{BUILD_HELP}")
     data.update(cpu_info())
     return data
 

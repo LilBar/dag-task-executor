@@ -258,7 +258,7 @@ Graph build_cycle() {
 struct TaskInfo {
     NodeState state = NodeState::Pending;
     std::string error;
-    int worker = 0;  // 1, 2, ... in order of first appearance. 0: the task never ran.
+    int worker = 0;  // 1, 2, ... in order of first appearance. 0: never ran, or not recorded.
     double start = 0;
     double end = 0;
 
@@ -299,12 +299,49 @@ std::vector<TaskInfo> analyse(const Result& result, const std::vector<Event>& ev
     return tasks;
 }
 
+// The executor never stops a run because of its event log: if it cannot store an event, it drops
+// it. A log is therefore compared with the Result before anything is concluded from it.
+enum class Trace {
+    Complete,    // Every task has exactly the events that its final state requires.
+    Incomplete,  // Some events are missing. The others are in the expected order.
+    Wrong        // A task has an event that it should not have, or in the wrong order.
+};
+
+Trace check_trace(const Result& result, const std::vector<Event>& events) {
+    std::vector<std::vector<NodeState>> recorded(result.nodes.size());
+    for (const auto& event : events) {
+        recorded[event.work.node].push_back(event.state);
+    }
+    Trace trace = Trace::Complete;
+    for (NodeId node = 0; node < result.nodes.size(); ++node) {
+        const NodeState final_state = result.nodes[node].state;
+        std::vector<NodeState> expected{final_state};  // A skipped task has only this event.
+        if (is_finished(final_state)) {
+            expected = {NodeState::Ready, NodeState::Running, final_state};
+        }
+        // Every recorded event must be found in the expected ones, in the same order.
+        auto next = expected.begin();
+        for (NodeState state : recorded[node]) {
+            next = std::find(next, expected.end(), state);
+            if (next == expected.end()) {
+                return Trace::Wrong;
+            }
+            ++next;
+        }
+        if (recorded[node].size() < expected.size()) {
+            trace = Trace::Incomplete;
+        }
+    }
+    return trace;
+}
+
+// Only meaningful for a complete trace.
 // The event log is in the order in which things happened, because the executor records every
 // event under its mutex. Reading it once from top to bottom is therefore enough.
 bool parents_finished_first(const Graph& graph, const std::vector<Event>& events) {
     std::vector<bool> succeeded(graph.nodes().size());
     for (const auto& event : events) {
-        if (event.state == NodeState::Running) {
+        if (event.state == NodeState::Ready || event.state == NodeState::Running) {
             for (NodeId parent : graph.nodes()[event.work.node].predecessors) {
                 if (!succeeded[parent]) {
                     return false;
@@ -312,23 +349,6 @@ bool parents_finished_first(const Graph& graph, const std::vector<Event>& events
             }
         } else if (event.state == NodeState::Succeeded) {
             succeeded[event.work.node] = true;
-        }
-    }
-    return true;
-}
-
-// A task that succeeded or failed started once and finished once. A skipped task never started.
-bool ran_exactly_once(const Result& result, const std::vector<Event>& events) {
-    std::vector<int> starts(result.nodes.size());
-    std::vector<int> finishes(result.nodes.size());
-    for (const auto& event : events) {
-        starts[event.work.node] += event.state == NodeState::Running;
-        finishes[event.work.node] += is_finished(event.state);
-    }
-    for (NodeId node = 0; node < result.nodes.size(); ++node) {
-        const int expected = is_finished(result.nodes[node].state) ? 1 : 0;
-        if (starts[node] != expected || finishes[node] != expected) {
-            return false;
         }
     }
     return true;
@@ -689,7 +709,8 @@ void write_json_events(std::ostream& out, const std::vector<Event>& events,
         out << (i == 0 ? "\n" : ",\n") << "{\"t_ms\":" << to_ms(event.time - events.front().time)
             << ",\"node\":" << event.work.node << ",\"state\":" << json_state(event.state)
             << ",\"worker\":";
-        if (event.state == NodeState::Running || is_finished(event.state)) {
+        const bool on_worker = event.state == NodeState::Running || is_finished(event.state);
+        if (on_worker && tasks[event.work.node].worker != 0) {
             out << tasks[event.work.node].worker << '}';
         } else {
             out << "null}";
@@ -757,15 +778,29 @@ int run_json(const std::string& scenario, int workers, bool fails) {
 
     // The page shows the median parallel run.
     const Sample& shown = median(parallel);
-    const auto tasks = analyse(shown.result, shown.events);
-    const auto path = critical_path(graph, tasks);
+    const bool shown_complete = check_trace(shown.result, shown.events) == Trace::Complete;
+    auto tasks = analyse(shown.result, shown.events);
+    if (!shown_complete) {
+        // The start of the run may be missing too, so no time of this trace can be trusted.
+        for (auto& task : tasks) {
+            task.worker = 0;
+            task.start = task.end = 0;
+        }
+    }
+    const auto path = shown_complete ? critical_path(graph, tasks) : std::vector<NodeId>{};
 
-    // The limit is the time of one worker divided by the critical path of that same run. With one
-    // worker, the tasks do not slow each other down.
+    // The speedup and its limit both start from the sequential time, so they can be compared. The
+    // critical path comes from a run with one worker, where the tasks do not slow each other down.
+    // It is another run than the one shown, so the limit is an estimate.
     const Sample& alone = median(one_worker);
-    const auto tasks_alone = analyse(alone.result, alone.events);
-    const double path_alone_ms = path_ms(critical_path(graph, tasks_alone), tasks_alone);
     const double sequential_ms = median(sequential).ms;
+    std::string path_alone_json = "null", limit_json = "null";
+    if (check_trace(alone.result, alone.events) == Trace::Complete) {
+        const auto tasks_alone = analyse(alone.result, alone.events);
+        const double path_alone_ms = path_ms(critical_path(graph, tasks_alone), tasks_alone);
+        path_alone_json = std::to_string(path_alone_ms);
+        limit_json = std::to_string(sequential_ms / path_alone_ms);
+    }
 
     out << ",\n\"validation\":{\"ok\":true,\"error\":null,\"cycle\":[]},\n";
     write_json_graph(out, graph);
@@ -773,27 +808,39 @@ int run_json(const std::string& scenario, int workers, bool fails) {
     write_json_nodes(out, graph, tasks);
     out << ",\n";
     write_json_events(out, shown.events, tasks);
-    out << ",\n\"critical_path\":{\"nodes\":" << json_numbers(path)
-        << ",\"ms\":" << path_ms(path, tasks) << ",\"one_worker_ms\":" << path_alone_ms << "}"
+    out << ",\n\"trace_complete\":" << (shown_complete ? "true" : "false")
+        << ",\n\"critical_path\":{\"nodes\":" << json_numbers(path) << ",\"ms\":";
+    if (shown_complete) {
+        out << path_ms(path, tasks);
+    } else {
+        out << "null";
+    }
+    out << ",\"one_worker_ms\":" << path_alone_json << "}"
         << ",\n\"timing\":{\"runs\":" << rounds << ",\"sequential\":" << json_samples(sequential)
         << ",\"one_worker\":" << json_samples(one_worker)
         << ",\"parallel\":" << json_samples(parallel)
         << ",\"one_worker_speedup\":" << sequential_ms / alone.ms
-        << ",\"speedup\":" << sequential_ms / shown.ms << ",\"limit\":" << alone.ms / path_alone_ms
-        << "}";
+        << ",\"speedup\":" << sequential_ms / shown.ms << ",\"limit\":" << limit_json << "}";
 
     // The checks look at every parallel run, not only at the one shown.
-    bool in_order = true, once = true, same = true;
+    bool in_order = true, same = true, missing = false, wrong = false;
     for (const auto* samples : {&one_worker, &parallel}) {
         for (const auto& sample : *samples) {
+            const Trace trace = check_trace(sample.result, sample.events);
+            missing = missing || trace == Trace::Incomplete;
+            wrong = wrong || trace == Trace::Wrong;
             in_order = in_order && parents_finished_first(graph, sample.events);
-            once = once && ran_exactly_once(sample.result, sample.events);
             same = same && same_results(sequential.front().result, sample.result);
         }
     }
     const auto boolean = [](bool value) { return value ? "true" : "false"; };
-    out << ",\n\"checks\":{\"parents_first\":" << boolean(in_order)
-        << ",\"ran_once\":" << boolean(once) << ",\"same_result\":" << boolean(same) << "}}\n";
+    // null means "cannot be verified": a missing event proves neither success nor failure.
+    out << ",\n\"checks\":{\"parents_first\":" << (missing ? "null" : boolean(in_order))
+        << ",\"event_sequence\":"
+        << (wrong     ? "false"
+            : missing ? "null"
+                      : "true")
+        << ",\"same_result\":" << boolean(same) << "}}\n";
     std::cout << out.str();
     return EXIT_SUCCESS;
 }
@@ -839,22 +886,40 @@ int run_demo(int workers) {
     executor.shutdown();
     const std::vector<Event> events = executor.events();
     const std::vector<TaskInfo> tasks = analyse(parallel, events);
+    const bool complete = check_trace(parallel, events) == Trace::Complete;
+    const auto unavailable = [] { std::cout << "  Unavailable: the event log is incomplete.\n"; };
 
     print_title("3. Task states, " + std::to_string(workers) + " worker(s)");
-    print_tasks(graph, tasks);
+    if (complete) {
+        print_tasks(graph, tasks);
+    } else {
+        for (NodeId node = 0; node < tasks.size(); ++node) {
+            std::cout << "  " << std::left << std::setw(15) << graph.nodes()[node].name
+                      << name_of(tasks[node].state) << '\n';
+        }
+        unavailable();
+    }
 
     print_title("4. Timeline: which worker ran which task");
-    double end_of_run = 0;
-    for (const auto& task : tasks) {
-        end_of_run = std::max(end_of_run, task.end);
+    if (complete) {
+        double end_of_run = 0;
+        for (const auto& task : tasks) {
+            end_of_run = std::max(end_of_run, task.end);
+        }
+        print_timeline(graph, tasks, workers, end_of_run);
+    } else {
+        unavailable();
     }
-    print_timeline(graph, tasks, workers, end_of_run);
 
     print_title("5. Critical path (slowest chain of dependent tasks)");
-    const auto path = critical_path(graph, tasks);
-    print_chain(graph, path);
-    std::cout << "  " << path_ms(path, tasks)
-              << " ms: no number of workers can finish faster than this.\n";
+    if (complete) {
+        const auto path = critical_path(graph, tasks);
+        print_chain(graph, path);
+        std::cout << "  " << path_ms(path, tasks)
+                  << " ms: no number of workers can finish faster than this.\n";
+    } else {
+        unavailable();
+    }
 
     print_title("6. Speed");
     std::ostringstream summary;
@@ -877,9 +942,8 @@ int run_demo(int workers) {
         all_ok = all_ok && ok;
     };
     check("Event log: every node started after all its parents finished",
-          parents_finished_first(graph, events));
-    check("Event log: every node ran exactly once (skipped nodes never ran)",
-          ran_exactly_once(parallel, events));
+          complete && parents_finished_first(graph, events));
+    check("Event log: one start and one end per executed node (none if skipped)", complete);
     check("Parallel result is identical to the sequential result",
           report && same_results(sequential, parallel));
 
