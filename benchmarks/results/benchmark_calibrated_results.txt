@@ -1,0 +1,23 @@
+Nodes: 64
+Iterations per task: 6087912
+Trials: 10
+
+Graph: Independent
+Workers: 1, median: 643.390 ms, p95: 650.818 ms, speedup: 1.000x
+Workers: 2, median: 315.132 ms, p95: 324.154 ms, speedup: 2.042x
+Workers: 4, median: 160.253 ms, p95: 165.988 ms, speedup: 4.015x
+Workers: 8, median: 91.436 ms, p95: 93.154 ms, speedup: 7.036x
+Average baseline time per node: 10.053 ms
+Speedup: 7.036x
+Target: >= 5x
+Result: PASS
+
+Graph: Chain
+Workers: 1, median: 641.202 ms, p95: 659.754 ms, speedup: 1.000x
+Workers: 2, median: 639.894 ms, p95: 655.217 ms, speedup: 1.002x
+Workers: 4, median: 638.961 ms, p95: 654.556 ms, speedup: 1.004x
+Workers: 8, median: 651.553 ms, p95: 669.985 ms, speedup: 0.984x
+Average baseline time per node: 10.019 ms
+Chain overhead: 1.614 %
+Target: <= 20 %
+Result: PASS
