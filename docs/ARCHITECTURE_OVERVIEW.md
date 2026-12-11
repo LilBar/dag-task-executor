@@ -1,12 +1,10 @@
 # Architecture Overview
 
-How our DAG Task Executor is built, for the exam presentation.
+How our DAG Task Executor is built.
 
 **Contents:** 1. Overview · 2. Components · 3. One run, step by step · 4. Threads and locking · 5. Design decisions · 6. Public API
 
-Related documents: [FUNCTIONAL_REQUIREMENTS.md](FUNCTIONAL_REQUIREMENTS.md) (what it does, tests, exam questions) and [ARCHITECTURE.md](../ARCHITECTURE.md) (the team's detailed rules).
-
-File names such as `executor.cpp:34` mean file and line. `.cpp` files are under `src/`, `.hpp` files under `include/dag/`.
+Related documents: [FUNCTIONAL_REQUIREMENTS.md](FUNCTIONAL_REQUIREMENTS.md) (what it does, tests) and [ARCHITECTURE.md](../ARCHITECTURE.md) (the team's detailed rules).
 
 ---
 
