@@ -1,0 +1,23 @@
+Test project /mnt/c/Users/Lilit/Desktop/dag-task-executor/build/tsan
+    Start 1: test_fair_queue
+1/9 Test #1: test_fair_queue ..................   Passed    0.02 sec
+    Start 2: test_fair_queue_faults
+2/9 Test #2: test_fair_queue_faults ...........   Passed    0.07 sec
+    Start 3: test_graph
+3/9 Test #3: test_graph .......................   Passed    0.93 sec
+    Start 4: test_run_lifecycle
+4/9 Test #4: test_run_lifecycle ...............   Passed    0.02 sec
+    Start 5: test_graph_parallel
+5/9 Test #5: test_graph_parallel ..............   Passed    1.76 sec
+    Start 6: test_scheduler
+6/9 Test #6: test_scheduler ...................   Passed    0.09 sec
+    Start 7: test_scheduler_faults
+7/9 Test #7: test_scheduler_faults ............   Passed    0.12 sec
+    Start 8: test_executor
+8/9 Test #8: test_executor ....................   Passed    0.09 sec
+    Start 9: test_executor_faults
+9/9 Test #9: test_executor_faults .............   Passed    0.05 sec
+
+100% tests passed, 0 tests failed out of 9
+
+Total Test time (real) =   3.32 sec
