@@ -1,0 +1,22 @@
+1000 nodes, median of 9, hardware threads: 16
+shape          workers         ms    speedup
+chain              seq     32.388
+chain                1     34.097       0.95
+chain                2     34.909       0.93
+chain                4     41.400       0.78
+chain                8     48.330       0.67
+fan-out            seq     32.741
+fan-out              1     33.092       0.99
+fan-out              2     16.700       1.96
+fan-out              4      8.934       3.66
+fan-out              8      5.549       5.90
+diamond            seq     32.932
+diamond              1     33.861       0.97
+diamond              2     17.044       1.93
+diamond              4      9.064       3.63
+diamond              8      5.674       5.80
+diamond-chain      seq     32.282
+diamond-chain        1     33.138       0.97
+diamond-chain        2     29.219       1.10
+diamond-chain        4     32.397       1.00
+diamond-chain        8     35.243       0.92
