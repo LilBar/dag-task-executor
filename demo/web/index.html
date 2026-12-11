@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DAG Task Executor</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header>
+  <h1>DAG Task Executor</h1>
+  <form id="controls">
+    <select id="scenario" aria-label="Scenario">
+      <option value="log">Log analysis pipeline</option>
+      <option value="chain">Chain</option>
+      <option value="fanout">Wide fan-out</option>
+      <option value="diamond">Diamond</option>
+      <option value="cycle">Graph with a cycle</option>
+    </select>
+    <fieldset id="workers">
+      <legend>Workers</legend>
+      <label><input type="radio" name="workers" value="1"><span>1</span></label>
+      <label><input type="radio" name="workers" value="2"><span>2</span></label>
+      <label><input type="radio" name="workers" value="4" checked><span>4</span></label>
+      <label><input type="radio" name="workers" value="8"><span>8</span></label>
+    </fieldset>
+    <label class="switch"><input type="checkbox" id="fail"><i></i>Failing task</label>
+    <button id="run" type="submit"><span class="spinner"></span><span id="run-text">Run</span></button>
+  </form>
+</header>
+
+<div id="error" role="alert" hidden><b>Error</b><span id="error-text"></span><button id="error-close" type="button" aria-label="Close">✕</button></div>
+
+<!-- The four parts of the project. The ones working at this moment of the replay are lit. -->
+<nav id="parts"></nav>
+
+<main>
+  <section id="graph-card" class="card">
+    <div class="card-head">
+      <h2 id="graph-title">Graph</h2>
+      <ul id="legend">
+        <li><i class="pending"></i>waiting</li>
+        <li><i class="ready"></i>ready</li>
+        <li><i class="running"></i>running</li>
+        <li><i class="succeeded"></i>✓ succeeded</li>
+        <li><i class="failed"></i>✗ failed</li>
+        <li><i class="skipped"></i>– skipped</li>
+      </ul>
+      <label class="switch critical-switch"><input type="checkbox" id="show-critical"><i></i>Critical path</label>
+    </div>
+    <div id="cycle-banner" hidden><b>Graph rejected</b><span id="cycle-text"></span></div>
+    <div id="graph-box">
+      <svg id="graph"></svg>
+      <p id="graph-hint">Choose a scenario and press <b>Run</b>.</p>
+    </div>
+    <div id="replay">
+      <button id="play" type="button" aria-label="Play" disabled>▶</button>
+      <input id="slider" type="range" min="0" max="1" step="any" value="0" aria-label="Replay time" disabled>
+      <output id="clock">–</output>
+      <select id="speed" aria-label="Replay speed">
+        <option value="1">real speed</option>
+        <option value="0.1">10× slower</option>
+        <option value="0.025" selected>40× slower</option>
+        <option value="0.01">100× slower</option>
+      </select>
+    </div>
+  </section>
+
+  <aside class="card">
+    <div class="tabs" data-tabs="side">
+      <button type="button" data-tab="results" class="on">Results</button>
+      <button type="button" data-tab="task">Task</button>
+    </div>
+    <div id="results" class="tab-body"><p class="empty">Results appear here after a run.</p></div>
+    <div id="task" class="tab-body" hidden><p class="empty">Click a task in the graph or the timeline.</p></div>
+  </aside>
+
+  <section id="bottom-card" class="card">
+    <div class="tabs" data-tabs="bottom">
+      <button type="button" data-tab="timeline" class="on">Timeline</button>
+      <button type="button" data-tab="compare">Compare 1 / 2 / 4 / 8</button>
+      <button type="button" data-tab="log">Event log</button>
+      <button type="button" data-tab="how">How it works</button>
+    </div>
+    <div id="timeline" class="tab-body"><p class="empty">One row per worker, after a run.</p></div>
+    <div id="compare" class="tab-body" hidden>
+      <div id="compare-head"><button id="compare-run" type="button"><span class="spinner"></span>Run with 1, 2, 4 and 8 workers</button><span id="compare-text"></span></div>
+      <div id="compare-body"></div>
+    </div>
+    <div id="log" class="tab-body" hidden><p class="empty">The executor's event log, after a run.</p></div>
+    <div id="how" class="tab-body" hidden></div>
+  </section>
+</main>
+
+<div id="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
