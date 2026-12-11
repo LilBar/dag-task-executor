@@ -1,0 +1,6 @@
+Workers: 8
+Wall-clock time: 5.003260 s
+CPU time: 0.000134 s
+Idle CPU usage: 0.002678 %
+Target: <= 5.000000 %
+Result: PASS

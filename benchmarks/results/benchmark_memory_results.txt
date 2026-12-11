@@ -1,0 +1,8 @@
+Live memory while retaining result: 1 MiB
+Nodes: 1000
+Workers: 2
+Payloads created: 1000
+Peak live payload memory: 2 MiB
+Live memory after cleanup: 0 MiB
+Target: <= 8 MiB
+Result: PASS
